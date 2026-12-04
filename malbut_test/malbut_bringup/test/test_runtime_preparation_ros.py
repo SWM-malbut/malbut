@@ -101,11 +101,11 @@ def runtime(monkeypatch, request):
         if group == 'motion':
             send = manager.send_response
 
-            def send_motion_reply(response, header):
+            def send_motion_reply(response, header, send_response=send):
                 if delay.drop_motion_reply:
                     delay.drop_motion_reply = False
                 else:
-                    send(response, header)
+                    send_response(response, header)
 
             manager.send_response = send_motion_reply
         backend.create_service(Trigger, service.replace('/manage_nodes', '/is_active'),
