@@ -382,7 +382,8 @@ class RuntimeControl(Node):
         try:
             if isinstance(request, ChangeState.Request):
                 for name, (state, change) in self._node_states.items():
-                    if client is change and request.transition.id == Transition.TRANSITION_CONFIGURE:
+                    if (client is change
+                            and request.transition.id == Transition.TRANSITION_CONFIGURE):
                         reply = read(state, GetState.Request(), name)
                         if reply.current_state.id == State.PRIMARY_STATE_INACTIVE:
                             return ChangeState.Response(success=True)
