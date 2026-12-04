@@ -15,6 +15,7 @@ ARGUMENTS = [
     'start_hardware', 'hardware_launch_file', 'nav2_params_file', 'slam_params_file', 'map',
     'scan_topic', 'odom_topic', 'restore_pose', 'use_sim_time', 'map_selection_file',
     'scheduled_patrol_enabled',
+    'on_demand_specs', 'on_demand_idle_timeout_s', 'on_demand_start_timeout_s',
 ]
 
 
@@ -77,7 +78,10 @@ def _setup(context):
                      'initial_map': initial_map, 'default_map': default_map,
                      'map_selection_file': value('map_selection_file'),
                      'relocalize_action': ('/relocalize'
-                                           if value('restore_pose') == 'true' else '')}],
+                                           if value('restore_pose') == 'true' else ''),
+                     'on_demand_specs': value('on_demand_specs'),
+                     'on_demand_idle_timeout_s': float(value('on_demand_idle_timeout_s')),
+                     'on_demand_start_timeout_s': float(value('on_demand_start_timeout_s'))}],
     ))
     return actions
 

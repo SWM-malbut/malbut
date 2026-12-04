@@ -18,7 +18,6 @@ import math
 from pathlib import Path
 import re
 
-import cv2
 import numpy as np
 import yaml
 
@@ -197,8 +196,13 @@ def load_slam_map(yaml_path: Path, map_id: str = "") -> SlamMap:
     if not image_path.is_absolute():
         image_path = yaml_path.parent / image_path
     image_path = image_path.resolve()
-    image = cv2.imread(str(image_path), cv2.IMREAD_GRAYSCALE)
-    if image is None:
+    from PIL import Image, UnidentifiedImageError
+    try:
+        with Image.open(image_path) as loaded:
+            image = np.asarray(loaded.convert("L"), dtype=np.uint8)
+    except (OSError, UnidentifiedImageError, ValueError) as error:
+        raise ValueError(f"cannot read occupancy image {image_path}") from error
+    if image.size == 0:
         raise ValueError(f"cannot read occupancy image {image_path}")
     resolution = float(metadata["resolution"])
     origin = metadata["origin"]
@@ -297,6 +301,8 @@ def clean_free_space(
     minimum_area: float = 0.4,
 ) -> np.ndarray:
     """Remove scan noise while preserving meaningful rooms and passages."""
+    import cv2
+
     if smoothing_meters < 0.0:
         raise ValueError("smoothing_meters cannot be negative")
     if minimum_area < 0.0:
@@ -344,6 +350,8 @@ def clean_free_space(
 
 
 def _dominant_wall_angle(mask: np.ndarray) -> float:
+    import cv2
+
     edges = cv2.Canny(mask, 50, 150)
     lines = cv2.HoughLinesP(
         edges,
@@ -428,6 +436,8 @@ def _ring_from_contour(
     simplify_meters: float,
     dominant_angle: float,
 ) -> list[list[float]]:
+    import cv2
+
     epsilon = simplify_meters / transform.resolution
     simplified = cv2.approxPolyDP(contour, epsilon, True)
     pixel_points = [
@@ -452,6 +462,8 @@ def mask_to_geometry(
     minimum_hole_area: float = 0.02,
 ) -> tuple[dict, list[list[list[float]]]]:
     """Convert cleaned free space to a simplified vector floor plan."""
+    import cv2
+
     contours, hierarchy = cv2.findContours(
         mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE
     )
@@ -527,6 +539,8 @@ def initial_room_feature(
     transform: MapTransform,
 ) -> dict:
     """Create one unassigned Room covering all explored walkable space."""
+    import cv2
+
     distance = cv2.distanceTransform(free, cv2.DIST_L2, 5)
     _, _, _, center = cv2.minMaxLoc(distance)
     representative_point = transform.world(*center)

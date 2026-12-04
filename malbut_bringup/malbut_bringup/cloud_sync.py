@@ -587,6 +587,7 @@ def state_payload(snapshot, map_info, maps, observed_at=None, navigation=None):
             ready=bool(mode == 'navigation' and runtime.get('ready') and pose
                        and servers.get('manager')),
             can_follow=bool(servers.get('follow_person')),
+            can_patrol=bool(snapshot.get('patrol') is not None or servers.get('patrol')),
             fall_stop=snapshot.get('patrol_fall'), fall_check=snapshot.get('fall_check')),
         'mapRevision': int(map_info.get('version', 0)),
         'observedAt': observed_at or datetime.now(timezone.utc).isoformat(),

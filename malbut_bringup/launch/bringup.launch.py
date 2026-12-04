@@ -1,5 +1,6 @@
 """Compose independent robot modules; no feature waits for another feature."""
 
+import json
 from pathlib import Path
 from uuid import uuid4
 
@@ -9,6 +10,7 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
 from malbut_bringup.launch_support import defaults, declarations, include, package_file
+from malbut_bringup.on_demand_modules import MODULE_ARGUMENTS, ON_DEMAND_MODULES
 from malbut_bringup.speech_audio import shared_xfm_source
 
 
@@ -24,6 +26,19 @@ def _setup(context):
                          ('relocalization', 'relocalization')):
         if value(option) == 'true':
             enabled.append(name)
+    deferred = {}
+    if value('on_demand_modules') == 'true':
+        for name in ON_DEMAND_MODULES:
+            if name in enabled:
+                enabled.remove(name)
+                deferred[name] = {
+                    'launch_file': package_file('malbut_bringup', f'launch/{name}.launch.py'),
+                    'arguments': {
+                        key: options[key]
+                        for key in MODULE_ARGUMENTS[name]
+                        if key in options
+                    },
+                }
     media = value('homecam') == 'true' or (
         value('homecam') == 'auto' and bool(context.environment.get('HOMECAM_BACKEND_URL', '')))
     if media:
@@ -56,6 +71,8 @@ def _setup(context):
         enabled.append('agent')
     for name in enabled:
         settings = dict(options)
+        if name == 'robot':
+            settings['on_demand_specs'] = json.dumps(deferred) if deferred else ''
         if name == 'robot' and value('patrol') != 'true':
             settings['scheduled_patrol_enabled'] = 'false'
         if name == 'robot' and value('relocalization') != 'true':

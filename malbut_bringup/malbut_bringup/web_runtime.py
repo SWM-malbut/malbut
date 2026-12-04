@@ -85,9 +85,14 @@ class SavedMapCatalog:
                     or metadata.get('negate') not in (0, 1)
                     or metadata.get('mode', 'trinary') not in ('trinary', 'scale', 'raw')):
                 raise ValueError('Map YAML has invalid Nav2 map metadata')
-            import cv2
-            pixels = cv2.imread(str(image_path), cv2.IMREAD_UNCHANGED)
-            if pixels is None or pixels.size == 0:
+            from PIL import Image, UnidentifiedImageError
+            try:
+                with Image.open(image_path) as image_file:
+                    image_file.load()
+                    width, height = image_file.size
+            except (OSError, UnidentifiedImageError, ValueError) as error:
+                raise ValueError('Map image cannot be decoded') from error
+            if width <= 0 or height <= 0:
                 raise ValueError('Map image cannot be decoded')
             return path
         except (OSError, RuntimeError, yaml.YAMLError) as error:
@@ -226,7 +231,8 @@ class RuntimeSupervisor:
                            / 'launch/bringup.launch.py')
             command = ['ros2', 'run', 'malbut_system_manager', 'managed_bringup',
                        str(launch_file),
-                       'web_panel:=false', 'publish_debug_image:=true',
+                       'web_panel:=false', 'publish_debug_image:=false',
+                       'on_demand_modules:=true',
                        f'start_hardware:={str(start_hardware).lower()}',
                        f'map_directory:={self.catalog.directory}']
             if mode == 'navigation':

@@ -112,7 +112,8 @@ def test_navigation_launch_uses_only_fixed_argv_and_explicit_selected_map(runtim
     # One Bringup; the requested mode only selects the first localization.
     assert args[0] == [
         'ros2', 'run', 'malbut_system_manager', 'managed_bringup', args[0][4],
-        'web_panel:=false', 'publish_debug_image:=true', 'start_hardware:=false',
+        'web_panel:=false', 'publish_debug_image:=false', 'on_demand_modules:=true',
+        'start_hardware:=false',
         f'map_directory:={supervisor.catalog.directory}',
         f'map:={supervisor.catalog.resolve("home.yaml")}']
     assert kwargs['start_new_session'] is True

@@ -24,11 +24,16 @@ def grid_to_world(column, row, resolution, origin):
 
 @lru_cache(maxsize=2)
 def _aligned_png(png, width, height, rotation):
-    import cv2
+    import io
     import numpy as np
+    from PIL import Image, UnidentifiedImageError
 
-    image = cv2.imdecode(np.frombuffer(png, dtype=np.uint8), cv2.IMREAD_COLOR)
-    if image is None or image.shape[:2] != (height, width):
+    try:
+        with Image.open(io.BytesIO(png)) as loaded:
+            image = loaded.convert('RGB')
+    except (OSError, UnidentifiedImageError, ValueError):
+        return None
+    if image.size != (width, height):
         return None
     cosine, sine = math.cos(rotation), math.sin(rotation)
     matrix = np.array([[cosine, -sine], [sine, cosine]])
@@ -38,11 +43,23 @@ def _aligned_png(png, width, height, rotation):
     new_width, new_height = np.ceil(maximum - minimum).astype(int)
     if new_width > 8192 or new_height > 8192:
         return None
-    # OpenCV samples at pixel centers; geometry is measured at cell boundaries.
-    translation = matrix @ np.array([0.5, 0.5]) - minimum - 0.5
-    affine = np.column_stack((matrix, translation))
-    rotated = cv2.warpAffine(image, affine, (int(new_width), int(new_height)),
-                             flags=cv2.INTER_NEAREST, borderValue=(247, 242, 247))
+    # Inverse boundary map: p_src = matrix.T @ (p_dst + minimum).
+    # PIL evaluates at output cell centers (x + 0.5, y + 0.5) and floors to source cell.
+    inv_offset = matrix.T @ minimum
+    coeffs = (
+        float(cosine), float(sine), float(inv_offset[0]),
+        float(-sine), float(cosine), float(inv_offset[1]),
+    )
+    transform_affine = getattr(Image, 'Transform', Image).AFFINE
+    resample_nearest = getattr(Image, 'Resampling', Image).NEAREST
+    rotated_img = image.transform(
+        (int(new_width), int(new_height)),
+        transform_affine,
+        coeffs,
+        resample=resample_nearest,
+        fillcolor=(247, 242, 247),
+    )
+    rotated = np.asarray(rotated_img)
     # Remove only the outside unknown margin introduced by rotation. Otherwise
     # "fit map" makes the useful floor plan much smaller than before alignment.
     known = np.any(rotated != (247, 242, 247), axis=2)
@@ -51,14 +68,13 @@ def _aligned_png(png, width, height, rotation):
     if len(rows):
         left, top = int(columns.min()), int(rows.min())
         right, bottom = int(columns.max()) + 1, int(rows.max()) + 1
-        rotated = rotated[top:bottom, left:right]
-        new_height, new_width = rotated.shape[:2]
-    success, encoded = cv2.imencode('.png', rotated)
-    if not success:
-        return None
+        rotated_img = rotated_img.crop((left, top, right, bottom))
+        new_width, new_height = rotated_img.size
+    buffer = io.BytesIO()
+    rotated_img.save(buffer, format='PNG')
     # Where the new lower-left boundary lies in the original image.
     lower_left = matrix.T @ (np.array([left, top + new_height]) + minimum)
-    return int(new_width), int(new_height), tuple(lower_left), encoded.tobytes()
+    return int(new_width), int(new_height), tuple(lower_left), buffer.getvalue()
 
 
 def aligned_preview(metadata, png, view):
@@ -137,34 +153,37 @@ def _metadata(message):
 
 
 def _encode_png(message, palette='costmap'):
-    import cv2
+    import io
     import numpy as np
+    from PIL import Image
 
     cells = np.asarray(message.data).reshape(message.info.height, message.info.width)
     if palette == 'map':
         # Match the existing user-facing live map (map_lifecycle.render_map_png)
         # without importing Gazebo code or altering native grid geometry/cells.
+        # RGB order (PNG decodes to OpenCV BGR (39, 31, 25) for occupied walls).
         pixels = np.full((*cells.shape, 3), (247, 242, 247), dtype=np.uint8)
         pixels[(cells >= 0) & (cells <= 19)] = (255, 255, 255)
-        pixels[cells >= 65] = (39, 31, 25)
+        pixels[cells >= 65] = (25, 31, 39)
         pixels[(cells > 19) & (cells < 65)] = (205, 205, 205)
+        mode = 'RGB'
     else:
-        # Match RViz Humble's makeCostmapPalette; OpenCV encodes BGRA, not RGBA.
+        # Match RViz Humble's makeCostmapPalette in RGBA order.
         # ros2/rviz: rviz_default_plugins/displays/map/palette_builder.cpp
         colors = np.zeros((102, 4), dtype=np.uint8)
         red = np.arange(1, 99) * 255 // 100
-        colors[1:99, 0] = 255 - red
-        colors[1:99, 2] = red
+        colors[1:99, 0] = red
+        colors[1:99, 2] = 255 - red
         colors[1:99, 3] = 255
-        colors[99] = (255, 255, 0, 255)  # Inscribed obstacle: cyan.
+        colors[99] = (0, 255, 255, 255)  # Inscribed obstacle: cyan.
         colors[100] = (255, 0, 255, 255)  # Lethal obstacle: magenta.
-        colors[101] = (134, 137, 112, 255)  # Unknown; free cells stay transparent.
+        colors[101] = (112, 137, 134, 255)  # Unknown; free cells stay transparent.
         pixels = colors[np.where(cells == -1, 101, cells)]
+        mode = 'RGBA'
     # OccupancyGrid row zero is at the bottom; PNG row zero is at the top.
-    success, encoded = cv2.imencode('.png', np.ascontiguousarray(pixels[::-1]))
-    if not success:
-        raise ValueError('Map PNG encoding failed')
-    return encoded.tobytes()
+    buffer = io.BytesIO()
+    Image.fromarray(np.ascontiguousarray(pixels[::-1]), mode=mode).save(buffer, format='PNG')
+    return buffer.getvalue()
 
 
 def _pose(pose):
