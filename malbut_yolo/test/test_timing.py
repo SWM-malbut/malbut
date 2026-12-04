@@ -8,6 +8,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 from malbut_interfaces.msg import SensorProcessingTrace
+from yolo_msgs.msg import Detection, DetectionArray
 
 
 @pytest.fixture
@@ -23,6 +24,8 @@ def wrapper(monkeypatch):
             self.seen.append(message)
             if self.failure:
                 raise RuntimeError('inference failed')
+            if self._pub is not None:
+                self._pub.publish(DetectionArray())
 
     upstream.YoloNode = StubYoloNode
     monkeypatch.setitem(sys.modules, 'yolo_ros.yolo_node', upstream)
@@ -37,6 +40,8 @@ def _instance(module, enabled=True):
     node = module.TimedYoloNode.__new__(module.TimedYoloNode)
     node.enable = enabled
     node._processing_enabled = True
+    node._pub = None
+    node._tracking_publisher = None
     node.seen = []
     node.failure = False
     node._timing_sequence = 0
@@ -50,6 +55,31 @@ def _image():
     stamp.sec = 42
     stamp.nanosec = 123456789
     return SimpleNamespace(header=SimpleNamespace(stamp=stamp))
+
+
+def test_weak_people_are_private_and_inferred_in_the_same_pass(wrapper, monkeypatch):
+    """The public feed keeps its confidence floor and non-person detections."""
+    node = _instance(wrapper)
+    public, tracking = [], []
+    node._pub = SimpleNamespace(publish=public.append)
+    node._tracking_publisher = SimpleNamespace(publish=tracking.append)
+    node._tracking_threshold = 0.15
+    node.threshold = 0.5
+
+    def upstream_once(self, _message):
+        assert self.threshold == 0.15
+        self._pub.publish(DetectionArray(detections=[
+            Detection(class_id=0, class_name='person', score=0.75),
+            Detection(class_id=0, class_name='person', score=0.25),
+            Detection(class_id=56, class_name='chair', score=0.75),
+            Detection(class_id=56, class_name='chair', score=0.25),
+        ]))
+
+    monkeypatch.setattr(wrapper.YoloNode, 'image_cb', upstream_once)
+    node.image_cb(_image())
+    assert [d.class_name for d in public[0].detections] == ['person', 'chair']
+    assert [d.score for d in tracking[0].detections] == [0.75, 0.25]
+    assert node.threshold == 0.5
 
 
 def test_trace_keeps_sensor_stamp_and_uses_monotonic_callback_boundaries(wrapper, monkeypatch):
@@ -106,19 +136,17 @@ def test_failed_inference_does_not_publish_completed_trace(wrapper):
     assert node._timing_sequence == 0
 
 
-def _lifecycle_instance(wrapper):
+def _lifecycle_instance(wrapper, monkeypatch, *, start_enabled=False):
     from unittest.mock import Mock
 
     node = _instance(wrapper)
     node._processing_enabled = False
-    node._activated = True
-    node._idle_since = None
-    node._idle_timeout = 60.0
-    node._idle_timer = Mock()
+    node._activated = False
     node._sub = None
     node._classes = None
     node._set_classes_srv = None
     node.model_type, node.model, node.device = 'YOLO', 'cached.pt', 'cpu'
+    node.imgsz_height, node.imgsz_width = 32, 64
     node.fuse_model = True
     model = Mock()
     node.type_to_model = {'YOLO': Mock(return_value=model)}
@@ -126,72 +154,72 @@ def _lifecycle_instance(wrapper):
     node.create_subscription = Mock(return_value=object())
     node.destroy_subscription = Mock()
     node.create_service = Mock(return_value=object())
+    node.destroy_service = Mock()
+    node.get_logger = Mock()
+    node.get_parameter = lambda _: SimpleNamespace(value=start_enabled)
+    node._pub = Mock()
+    monkeypatch.setattr(wrapper.LifecycleNode, 'on_activate', lambda *_: None)
+    monkeypatch.setattr(wrapper.LifecycleNode, 'on_deactivate', lambda *_: None)
     return node, model
 
 
-def test_idle_has_no_weights_and_quick_resume_reuses_loaded_model(wrapper, monkeypatch):
-    """Only first demand loads weights; short breaks retain the same instance."""
-    node, model = _lifecycle_instance(wrapper)
-    now = [0.0]
-    monkeypatch.setattr(wrapper.time, 'monotonic', lambda: now[0])
-    node._change_processing(False)
-    node._expire_model()
-    node.type_to_model['YOLO'].assert_not_called()
-    node._change_processing(True)
+def test_startup_warms_once_without_subscribing_or_publishing(wrapper, monkeypatch):
+    node, model = _lifecycle_instance(wrapper, monkeypatch)
+    publisher = node._pub
+    assert node.on_activate(None) == wrapper.TransitionCallbackReturn.SUCCESS
     assert node.yolo is model
     model.to.assert_called_once_with('cpu')
     model.fuse.assert_called_once()
-    node._change_processing(False)
+    assert node._activated
     assert node._sub is None
-    now[0] = 59.0
-    node._expire_model()
-    assert node.yolo is model
-    node._change_processing(True)
-    now[0] = 70.0
-    node._expire_model()
-    assert node.yolo is model
+    node.create_subscription.assert_not_called()
+    assert len(node.seen) == 1 and not node.traces
+    frame = node.seen[0]
+    assert (frame.width, frame.height, frame.encoding) == (64, 32, 'bgr8')
+    assert len(frame.data) == 32 * 64 * 3
+    assert node._pub is publisher
+    publisher.publish.assert_not_called()
+
+
+def test_processing_toggles_only_rgb_until_lifecycle_deactivation(wrapper, monkeypatch):
+    node, model = _lifecycle_instance(wrapper, monkeypatch, start_enabled=True)
+    assert node.on_activate(None) == wrapper.TransitionCallbackReturn.SUCCESS
+    assert node._sub is not None
+    for _ in range(3):
+        assert node._set_processing(SimpleNamespace(data=False), SimpleNamespace()).success
+        assert node._sub is None and node.yolo is model
+        assert node._set_processing(SimpleNamespace(data=True), SimpleNamespace()).success
+        assert node._sub is not None and node.yolo is model
+    assert len(node.seen) == 1
     node.type_to_model['YOLO'].assert_called_once()
-    assert node.create_subscription.call_count == 2
+    node.on_deactivate(None)
+    assert not hasattr(node, 'yolo') and not node._activated and node._sub is None
 
 
-def test_long_idle_releases_and_reload_preserves_explicit_classes(wrapper, monkeypatch):
-    """Drop the last model reference only after grace period; reload on demand."""
-    node, model = _lifecycle_instance(wrapper)
-    now = [0.0]
-    monkeypatch.setattr(wrapper.time, 'monotonic', lambda: now[0])
-    node._change_processing(True)
-    node.set_classes_cb(SimpleNamespace(classes=['person', 'box']), object())
-    node._change_processing(False)
-    now[0] = 61.0
-    node._expire_model()
-    assert not hasattr(node, 'yolo')
-    assert node._sub is None
-    node._change_processing(True)
-    assert node.type_to_model['YOLO'].call_count == 2
-    assert model.set_classes.call_count == 2
-    model.set_classes.assert_called_with(['person', 'box'])
-    node.create_service.assert_called_once()
-
-
-def test_failed_load_can_be_retried_without_subscribing_or_claiming_ready(wrapper):
-    """A model load failure is visible to Manager and doesn't leave RGB active."""
-    node, model = _lifecycle_instance(wrapper)
-    node.type_to_model['YOLO'].side_effect = FileNotFoundError('cached.pt')
+@pytest.mark.parametrize('infer_failed', [False, True])
+def test_failed_startup_does_not_advertise_processing_ready(wrapper, monkeypatch, infer_failed):
+    node, _ = _lifecycle_instance(wrapper, monkeypatch, start_enabled=True)
+    publisher = node._pub
+    if infer_failed:
+        node.failure = True
+    else:
+        node.type_to_model['YOLO'].side_effect = FileNotFoundError('cached.pt')
+    assert node.on_activate(None) == wrapper.TransitionCallbackReturn.ERROR
     response = node._set_processing(SimpleNamespace(data=True), SimpleNamespace())
-    assert not response.success and 'load failed' in response.message
+    assert not response.success and not node._activated
     assert not node._processing_enabled
     assert not hasattr(node, 'yolo')
+    assert node._pub is publisher
+    publisher.publish.assert_not_called()
     node.create_subscription.assert_not_called()
-    node.type_to_model['YOLO'].side_effect = None
-    assert node._set_processing(SimpleNamespace(data=True), SimpleNamespace()).success
-    assert node.yolo is model
 
 
-def test_vendor_enable_does_not_override_manager_idle(wrapper):
+def test_vendor_enable_does_not_override_manager_idle(wrapper, monkeypatch):
     """External enable remains compatible without forcing idle detector awake."""
-    node, _ = _lifecycle_instance(wrapper)
+    node, _ = _lifecycle_instance(wrapper, monkeypatch)
+    assert node.on_activate(None) == wrapper.TransitionCallbackReturn.SUCCESS
     assert node.enable_cb(SimpleNamespace(data=True), SimpleNamespace()).success
-    node.type_to_model['YOLO'].assert_not_called()
+    assert node._sub is None
     node._change_processing(True)
     assert node.enable_cb(SimpleNamespace(data=False), SimpleNamespace()).success
     assert node._sub is None
@@ -203,14 +231,12 @@ def test_vendor_enable_does_not_override_manager_idle(wrapper):
 
 @pytest.mark.parametrize('kind', ['World', 'YOLOE'])
 def test_open_vocabulary_classes_can_be_set_before_first_processing(wrapper, monkeypatch, kind):
-    """Keep the class-selection endpoint available even while weights are deferred."""
-    node, model = _lifecycle_instance(wrapper)
+    """Keep the class-selection endpoint available when RGB is idle."""
+    node, model = _lifecycle_instance(wrapper, monkeypatch)
     node.model_type = kind
     node.type_to_model = {kind: node.type_to_model['YOLO']}
-    node.get_parameter = lambda _: SimpleNamespace(value=False)
-    monkeypatch.setattr(wrapper.LifecycleNode, 'on_activate', lambda *_: None)
     assert node.on_activate(None) == wrapper.TransitionCallbackReturn.SUCCESS
-    node.type_to_model[kind].assert_not_called()
+    node.type_to_model[kind].assert_called_once()
     assert node.create_service.call_args_list[-1].args[1] == 'set_classes'
     node.set_classes_cb(SimpleNamespace(classes=['person']), object())
     assert node.yolo is model

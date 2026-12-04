@@ -24,6 +24,7 @@ import yaml
 from .drive_mode import PatrolFallStops
 from .web_map import MapCache
 from .web_runtime import RuntimeSupervisor, SavedMapCatalog
+from .map_selection import BLANK_MAP_ID, resolve_map_selection
 from .zone_override import ZoneOverride
 from .zones import (
     COSTS, MAX_POINTS, MAX_ZONES, read_zones, valid_zone_id, with_zone_ids, write_zones,
@@ -104,7 +105,8 @@ def validate_command(payload):
                 and payload['mode'] == 'navigation'
                 and isinstance(payload['map'], str)
                 and Path(payload['map']).name == payload['map']
-                and Path(payload['map']).suffix in ('.yaml', '.yml')):
+                and (payload['map'] == BLANK_MAP_ID
+                     or Path(payload['map']).suffix in ('.yaml', '.yml'))):
             return payload
         raise ValueError('Choose mapping, or navigation with a listed map filename')
     if payload.get('command') == 'debug_start':
@@ -191,7 +193,8 @@ def validate_command(payload):
 def live_zone_map(runtime, catalog):
     """Return the saved map in use when this panel may edit its Zones."""
     localization = runtime.get('localization') or {}
-    if localization.get('mode') != 'LOCALIZATION' or not localization.get('map'):
+    if (localization.get('mode') != 'LOCALIZATION' or not localization.get('map')
+            or localization.get('local_only') is True):
         raise ValueError('Zones belong to a saved map; drive on a saved map first')
     if catalog is None:
         raise ValueError('This panel has no map directory')
@@ -343,6 +346,7 @@ class PanelData:
         self.patrol_fall = None
         self.manual = {'state': 'IDLE', 'message': ''}
         self.frames = {}
+        self.debug_requested_s = None
         self.encoded = (None, b'')
         self.map_cache = MapCache(palette=map_palette)
         self.map_active = False
@@ -395,6 +399,8 @@ class PanelData:
     def jpeg(self, stream):
         """Encode on demand once per latest raw frame, shared by all viewers."""
         with self.lock:
+            if stream == 'debug':
+                self.debug_requested_s = time.monotonic()
             frame = self.frames.get(stream)
         if frame is None or time.monotonic() - frame[0] > 5.0:
             raise ValueError('No recent image received')
@@ -451,7 +457,7 @@ class RosBridge:
         from rclpy.node import Node
         from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
         from rosidl_runtime_py.convert import message_to_ordereddict
-        from sensor_msgs.msg import CompressedImage, Image
+        from sensor_msgs.msg import Image
         from std_msgs.msg import String
         from tf2_ros import Buffer, TransformListener
 
@@ -544,14 +550,15 @@ class RosBridge:
         # Only the LAN panel serves these streams. The cloud bridge forwards
         # homecam's existing health heartbeat and never consumes image pixels.
         if subscribe_images:
-            self.subscriptions.extend([
+            self.subscriptions.append(
                 self.node.create_subscription(Image, self.topics['rgb_topic'],
                                               lambda msg: data.receive_frame('raw', msg),
                                               sensor_qos),
-                self.node.create_subscription(CompressedImage, self.topics['debug_topic'],
-                                              lambda msg: data.receive_frame('debug', msg),
-                                              sensor_qos),
-            ])
+            )
+            self._debug_subscription = None
+            self._debug_timer = self.node.create_timer(
+                1.0, lambda: self._refresh_debug_subscription(sensor_qos),
+            )
         self.subscriptions.extend(self.node.create_subscription(
             GoalStatusArray, name + '/_action/status',
             lambda msg, name=name: self._action_status(name, msg),
@@ -592,6 +599,23 @@ class RosBridge:
             request.data = enabled
             client.call_async(request)
             self.zone_override.mark_sent(service, enabled)
+
+    def _refresh_debug_subscription(self, qos):
+        """Only subscribe while a LAN viewer is requesting person previews."""
+        with self.data.lock:
+            last_request = self.data.debug_requested_s
+        wanted = last_request is not None and time.monotonic() - last_request < 5.0
+        if wanted and self._debug_subscription is None:
+            from sensor_msgs.msg import CompressedImage
+            self._debug_subscription = self.node.create_subscription(
+                CompressedImage, self.topics['debug_topic'],
+                lambda msg: self.data.receive_frame('debug', msg), qos,
+            )
+        elif not wanted and self._debug_subscription is not None:
+            self.node.destroy_subscription(self._debug_subscription)
+            self._debug_subscription = None
+            with self.data.lock:
+                self.data.frames.pop('debug', None)
 
     def _refresh(self):
         with self.data.lock:
@@ -661,8 +685,7 @@ class RosBridge:
                 status['waiting'] = progress['missing']
                 status['message'] += ' · 준비 중' if progress['state'] != 'ERROR' else ' · 실패'
                 if progress['state'] == 'ERROR' and status['state'] == 'RUNNING':
-                    status['message'] += (' · Bringup 복구로 재시도' if self.data.servers['manager']
-                                          else ' · 관리자 미실행: Bringup 종료 후 재시작 필요')
+                    status['message'] += ' · Bringup 종료 후 재시작 필요'
             else:
                 status['message'] += ' · 완료'
             if self.runtime_message:
@@ -844,7 +867,7 @@ class RosBridge:
             self.runtime_message = 'Bringup is running; request AutoSLAM to create a map'
             return
         request = self.load_map_request()
-        request.map_url = str(self.catalog.resolve(payload['map']))
+        request.map_url = str(resolve_map_selection(self.catalog, payload['map']))
         future = self.load_map.call_async(request)
         self.runtime_message = 'Switching localization; missions using the base must be stopped'
         future.add_done_callback(lambda done: self._switched(payload, done))
@@ -855,9 +878,9 @@ class RosBridge:
         except Exception as error:
             self.runtime_message = f'Localization switch failed: {error}'
             return
-        # The manager's localization message tells whether the pose was found.
         ok = response.result == 0
-        message = ('Saved map loaded' if ok else
+        loaded = '빈 지도 적용 완료' if payload['map'] == BLANK_MAP_ID else '저장 지도 적용 완료'
+        message = (loaded if ok else
                    f'Map was not loaded (result {response.result}); '
                    'cancel base missions or check the map')
         self.runtime_message = message if ok else f'Localization switch failed: {message}'

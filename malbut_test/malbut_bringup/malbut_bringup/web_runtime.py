@@ -13,6 +13,8 @@ import time
 
 import yaml
 
+from .map_selection import resolve_map_selection
+
 
 ANSI = re.compile(r'\x1b\[[0-9;]*m')
 LAUNCH_ERROR = re.compile(r'\[ERROR\] \[launch\]: (?:Caught exception in launch[^:]*: )?(.+)')
@@ -203,7 +205,7 @@ class RuntimeSupervisor:
         if mode == 'mapping' and map_id is not None:
             raise ValueError('Mapping does not load a saved map')
         if mode == 'navigation':
-            self.catalog.resolve(map_id)
+            resolve_map_selection(self.catalog, map_id)
         with self._lock:
             if self._closed or self._closing:
                 raise RuntimeError('Bringup supervisor is closing')
@@ -230,7 +232,10 @@ class RuntimeSupervisor:
                        f'start_hardware:={str(start_hardware).lower()}',
                        f'map_directory:={self.catalog.directory}']
             if mode == 'navigation':
-                command.append(f'map:={self.catalog.resolve(map_id)}')
+                command.extend([
+                    f'map:={resolve_map_selection(self.catalog, map_id)}',
+                    'restore_pose:=false',
+                ])
             self.log_directory.mkdir(parents=True, exist_ok=True)
             self._log = tempfile.NamedTemporaryFile(
                 mode='w', prefix=f'{mode}-', suffix='.log',

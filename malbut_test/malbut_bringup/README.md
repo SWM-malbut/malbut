@@ -126,8 +126,8 @@ stateDiagram-v2
     Saved --> Mapping: AutoSLAM 요청
     Mapping --> Default: 기본 지도에서 시작 / SLAM 종료
     Mapping --> Saved: 저장 지도에서 시작 / SLAM 종료
-    Default --> Saved: 저장 지도 선택 / 위치 보정
-    Saved --> Saved: 다른 지도 선택 / 위치 보정
+    Default --> Saved: 저장 지도 선택
+    Saved --> Saved: 다른 저장 지도 선택
 ```
 
 - 관리자는 지도/비지도 모드와 지도 유무 실행 제한을 갖지 않습니다.
@@ -153,6 +153,7 @@ stateDiagram-v2
 - 시스템 관리자·Agent·VLM은 유휴 제어 대상이 아닙니다.
   공용 카메라·LiDAR 드라이버·odom·TF도 계속 실행합니다.
 - 추적용 YOLO·ID 연결·RGB-D 위치 추정·LiDAR 전처리는 추적 요청 때만 입력을 받습니다.
+  입력 처리는 Nav2가 깨어나는 동안 준비하며, 양쪽 준비가 확인된 뒤 추적 Goal을 전달합니다.
   프로세스·모델·ID 갤러리는 유지하고, 유휴 전환 때 영상 동기화 큐만 비웁니다.
 - 순찰의 RGB·costmap·TF 연결은 유지해 실행 중 구독 해제에 따른 executor 오류를 방지합니다.
   최신 영상·costmap이 준비된 후 Goal을 전달하며, 완료·취소 후 영상·스캔 버퍼를 비웁니다.
@@ -196,7 +197,7 @@ stateDiagram-v2
 | `/malbut/localization/start_mapping` | AMCL·기존 지도에서 SLAM으로 제공자 인계 |
 | `/malbut/localization/mapping_ready` | SLAM 지도·TF 준비 후 전역 주행 활성화 |
 | `/malbut/localization/stop_mapping` | SLAM 종료 후 이전 지도·AMCL 복원 |
-| `/malbut/localization/load_map` | 저장 지도 로드·선택적 위치 보정 |
+| `/malbut/localization/load_map` | 선택 지도 로드. 자동 위치 보정 없음 |
 | `/malbut/localization/state` | 실제 지도 제공자·지도·결과; 기존 웹 필드 호환 |
 
 세부 전환 조건은 [위치 추정 운영 안내](README_OPERATIONS.md#위치-추정-전환),

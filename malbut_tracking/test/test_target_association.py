@@ -60,6 +60,20 @@ def test_stale_id_cannot_override_nearest_current_camera_person():
     assert selected.observed_track_id == 'person-8'
 
 
+def test_existing_id_survives_crossing_before_an_unambiguous_reacquisition():
+    """The closest adjacent box cannot steal an established target."""
+    current = _candidate(1, 1.25, 0.85, 'old')
+    crossing = _candidate(0, 1.01, 0.99, 'other')
+    prediction = Point2D(1.0, 0.0)
+    assert select_target_candidate(
+        [crossing, current], prediction, preferred_track_id='old', maximum_residual_m=0.40,
+    ) == current
+    assert select_target_candidate(
+        [crossing, _candidate(2, 0.9, 0.95, 'third')], prediction,
+        preferred_track_id='old', maximum_residual_m=0.40,
+    ) is None
+
+
 def test_id_change_still_selects_the_nearest_visible_camera_person():
     """A stale Re-ID value cannot suppress a current camera observation."""
     selected = select_target_candidate(

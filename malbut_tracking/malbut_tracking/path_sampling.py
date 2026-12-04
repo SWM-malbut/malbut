@@ -5,7 +5,32 @@ import math
 
 from nav_msgs.msg import Path
 
-from .geometry import Point2D
+from .geometry import normalize_angle, Point2D, quaternion_to_yaw
+
+
+def reuses_route(previous: Path, proposed: Path, resolution: float, yaw_tolerance: float) -> bool:
+    """Match the remaining corridor and final heading, ignoring stamps and elapsed prefix."""
+    if previous.header.frame_id != proposed.header.frame_id or resolution <= 0.0:
+        return False
+
+    def cells(path):
+        result = []
+        for pose in path.poses:
+            point = pose.pose.position
+            cell = math.floor(point.x / resolution), math.floor(point.y / resolution)
+            if not result or cell != result[-1]:
+                result.append(cell)
+        return result
+
+    old_cells, new_cells = cells(previous), cells(proposed)
+    if not new_cells or old_cells[-len(new_cells):] != new_cells:
+        return False
+    a = previous.poses[-1].pose.orientation
+    b = proposed.poses[-1].pose.orientation
+    yaw_delta = normalize_angle(
+        quaternion_to_yaw(a.x, a.y, a.z, a.w) - quaternion_to_yaw(b.x, b.y, b.z, b.w),
+    )
+    return abs(yaw_delta) <= yaw_tolerance
 
 
 def path_to_standoff(path: Path, target: Point2D, standoff_m: float) -> Path:

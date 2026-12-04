@@ -16,7 +16,7 @@ publishes velocity commands directly.
 
 - `malbut_yolo`: upstream `yolo_ros` → `/yolo/detections`
   (`yolo_msgs/msg/DetectionArray`).
-- `malbut_reid`: matching RGB + YOLO boxes →
+- `malbut_reid`: tracking-only people on `/yolo/person_tracking_detections` →
   `/perception/person/detections_2d` (`vision_msgs/msg/Detection2DArray`).
 - `malbut_tracking/person_localizer`: those identities + aligned RGB-D →
   `/perception/person/detections_3d` (`vision_msgs/msg/Detection3DArray`).
@@ -31,10 +31,18 @@ The localizer matches the original RGB stamp after asynchronous inference;
 it never substitutes a newer image/depth pair for an older detection.
 Depth conversion is restricted to each person's central ROI before the same
 median/dispersion calculation; it does not convert the whole frame per person.
+The public detector feed retains its confidence floor. The lower-score
+person-only feed may continue a confirmed box track; it cannot start or
+confirm one. Preview rendering uses the existing range calculation and
+only runs with an image subscriber. RGB pixels are not retained in the
+identity synchronization queue when previews are not requested.
 
-The follower's Action, target selection, fusion, navigation policy and LiDAR
-algorithm are unchanged in this packaging migration. Launch parameter scopes
-are isolated so localizer/LiDAR YAML cannot overwrite the follower YAML.
+An RGB ray with real returns beyond the configured depth range can support an
+approach. Missing returns only give bearing: their position covariance is
+unbounded (`+inf`), not a finite range lower bound. The follower publishes a
+metric target pose only when RGB-D or an associated current LiDAR observation
+provides a range. It does not turn a ray or a planning waypoint into a target
+position. Launch parameter scopes remain isolated.
 
 ## Benchmark
 
@@ -49,8 +57,8 @@ to evaluate another compatible humanoid appearance without changing code.
 
 - Input detections: `/perception/person/detections_3d`
 - LiDAR foreground clusters: `/perception/lidar/foreground_clusters`
-- Global navigation grid: `/global_costmap/costmap_raw` (camera-ray target and
-  line-fallback checks only; Nav2's planner places every tracking goal)
+- Global navigation grid: `/global_costmap/costmap_raw` (standoff corridor,
+  bounded camera-ray approach, and line-fallback checks)
 - Follow action: `/follow_person` (`malbut_interfaces/action/FollowPerson`)
 - State: `/tracking/person/status`
 - Estimated map pose: `/tracking/person/estimated_target_pose`
@@ -66,6 +74,14 @@ field when a map message arrives, removes saved geometry through cached lookups,
 only compact foreground clusters. The Python follower therefore does not loop
 over raw rays or recompute scan TF, and it never searches Nav2's merged master
 costmap for dynamic objects.
+
+The explicit built-in blank map has no static geometry to subtract. When
+`/malbut/localization/state` reports `local_only: true`, the follower splits
+the gated track/cluster assignment into independent components before solving.
+All valid pairs remain eligible; the LiDAR input, association gates, and Nav2
+obstacle layers keep their existing behavior. LiDAR can continue an observed,
+camera-labeled track, but only a new camera observation can label a different
+track in blank-map mode. Nearby furniture is not evidence of a new person.
 While measurement-time TF is pending, the C++ node retains that scan and only
 the newest successor (at most two scans). This prevents continuously replacing
 the waiting scan before its TF arrives. The original stamps and 0.30 s TF
@@ -79,20 +95,22 @@ scan updates. New tracks remain tentative until repeated measurements confirm
 them, and confirmed tracks coast for a bounded time through short occlusion.
 The follower therefore does not misrepresent every scene residual as a moving
 object, and LiDAR can never select a person before RGB-D establishes identity.
-The global costmap remains an input only for the camera-ray target beyond the
-depth range and for the short line fallback.
+Camera-LiDAR fusion requires compatible measurement timestamps and keeps the
+current label through small residual changes.
 
 RGB-D is the primary long-range position source, so a visible person remains
 followable even outside the LiDAR/costmap observation area. Camera-only motion
 continuously derives targets from current sensor observations. The follower
-asks Nav2 `ComputePathToPose` for a route to a point pulled 0.5 m from the
-person toward the robot, selecting `FollowPersonAStar` (Navfn with `use_astar: true`) on the
+asks Nav2 `ComputePathToPose` for a route to the requested standoff if the
+live grid shows a clear corridor. A blocked corridor keeps the previous
+planning goal pulled 0.5 m from the person toward the robot. It selects
+`FollowPersonAStar` (Navfn with `use_astar: true`) on the
 robot. Other navigation keeps `GridBased`; the Gazebo launch explicitly uses
 its existing `GridBased` Smac 2D A* planner. The person's LiDAR cells and their
 inflation make that goal cell unreachable, so Nav2's planner `tolerance`
 (0.5 m in the robot's `nav2_params.yaml`, `FollowPersonAStar`) ends the route
 at the nearest reachable cell;
-the follower does not search the costmap for a goal itself. It keeps the
+the follower still delegates obstacle-aware planning to Nav2. It keeps the
 route's prefix up to the first entry into the requested person-distance
 circle, with the endpoint facing the person; it never shortcuts across the
 planned detour. This prevents a full path toward the person's own position
@@ -110,6 +128,8 @@ Nav2 owns
 both translation and body rotation; there is no downstream camera-yaw mixer.
 A newer path directly preempts the
 running `FollowPath` goal without an explicit cancel/stop gap.
+An unchanged remaining route and final heading keep the existing goal instead
+of resetting the controller's arrival and critic state.
 Forward/retreat reversals are different: they cancel the old motion and
 invalidate its in-flight plan before planning the newest target. Uncertain
 bearing-only depth cannot leave an earlier retreat running.
@@ -210,7 +230,8 @@ ros2 action send_goal \
 
 Cancel the command with `Ctrl-C`, or use an action client to cancel its goal.
 `target_mode: 0` initially selects the highest-confidence visible person, then
-continues by spatial continuity. Mode
+prefers a spatially consistent current detector ID. A replacement ID has to be
+unambiguous and consistent across consecutive camera observations. Mode
 `1` follows only `target_person_id`; that stable family identity must be
 provided by the upstream perception/identity component.
 Before the first person is acquired, the action remains active and the robot
@@ -226,13 +247,17 @@ follower finishes the frozen waypoint (or accepts it within the recovery-only
 0.08 m tolerance), turns directly toward the final green sensor target, and
 then requests the existing full Nav2 route to the last observed position.
 Active translation routes in both recovery phases
-are replanned every 0.2 s without changing the frozen destination; a busy
+are reconsidered every 0.2 s without changing the frozen destination. A
+running route with the same planning grid is kept; a busy
 planner remains singly owned and failed requests retain retry backoff. It
-finally performs collision-checked 270-degree `Spin` searches in the direction
-of the person's last camera bearing until the target returns or the Action is
-explicitly canceled. A current camera observation immediately updates the
-green target even if its detector ID changed; LiDAR is used to refine its
-range and continue it through temporary camera loss.
+then performs collision-checked 270-degree `Spin` searches in the direction
+of the person's last camera bearing. In visible-person mode, the reset clock
+starts once the observation grace and both predictions expire. The camera
+prediction lasts only through its horizon, and the confirmed LiDAR track
+lasts only within its measurement-age and missed-scan limits. Old coordinates
+retained for search do not count. After 3.0 s without any of this evidence,
+recovery motion is canceled and the same action waits for a new person.
+Registered-person mode keeps searching for the requested identity.
 An active-only 0.2 s motion timer also rechecks alignment, hold and retreat
 using fresh robot TF and the original observation timestamp. It cannot extend
 sensor validity, restart an unchanged non-preemptible BackUp, or run while idle.

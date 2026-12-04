@@ -5,6 +5,27 @@ from pathlib import Path
 import tempfile
 
 
+BLANK_MAP_ID = '@blank'
+
+
+def blank_map_path():
+    """Return the one installed map that opts in to local-only operation."""
+    from ament_index_python.packages import get_package_share_directory
+
+    return (Path(get_package_share_directory('malbut_bringup'))
+            / 'config' / 'blank_map.yaml').resolve()
+
+
+def resolve_map_selection(catalog, map_id):
+    """Keep the built-in selection separate from saved-map CRUD."""
+    if map_id != BLANK_MAP_ID:
+        return catalog.resolve(map_id)
+    path = blank_map_path()
+    if not path.is_file():
+        raise ValueError('Built-in blank map is not installed')
+    return path
+
+
 def remembered_map(selection_file):
     """Return an existing saved YAML, or let Bringup use its default map."""
     if not selection_file:

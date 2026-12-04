@@ -33,6 +33,7 @@ def generate_launch_description():
         'depth_topic': '/camera/depth/image_raw',
         'camera_info_topic': '/camera/color/camera_info',
         'yolo_detections_topic': '/yolo/detections',
+        'yolo_tracking_detections_topic': '/yolo/person_tracking_detections',
         'detections_2d_topic': '/perception/person/detections_2d',
         'detections_3d_topic': '/perception/person/detections_3d',
         'processing_trace_topic': '/perception/sensor_processing_trace',
@@ -62,6 +63,7 @@ def generate_launch_description():
         'config': str(yolo_share / 'config/yolo.yaml'),
         'namespace': 'yolo',
         'detections_topic': LaunchConfiguration('yolo_detections_topic'),
+        'tracking_detections_topic': LaunchConfiguration('yolo_tracking_detections_topic'),
         'processing_trace_topic': LaunchConfiguration('yolo_processing_trace_topic'),
     })
     reid_arguments = {key: LaunchConfiguration(key) for key in (
@@ -73,6 +75,7 @@ def generate_launch_description():
         reid_share / 'config/person_reidentification.yaml'
     )
     reid_arguments['python_executable'] = LaunchConfiguration('reid_python_executable')
+    reid_arguments['yolo_detections_topic'] = LaunchConfiguration('yolo_tracking_detections_topic')
     shared_nodes = [
         GroupAction([IncludeLaunchDescription(
             PythonLaunchDescriptionSource(str(share / 'launch' / filename)),

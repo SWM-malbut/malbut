@@ -61,6 +61,8 @@ def test_valid_commands_are_not_launched_by_validation():
     assert validate_command({'command': 'bringup_start', 'mode': 'mapping'})
     assert validate_command({'command': 'bringup_start', 'mode': 'navigation',
                              'map': 'home.yaml'})
+    assert validate_command({'command': 'bringup_start', 'mode': 'navigation',
+                             'map': '@blank'})
     assert validate_command({'command': 'bringup_stop'})
 
 
@@ -123,6 +125,26 @@ def test_stale_images_are_not_reported_as_live():
     data.frames['raw'] = (0, object())
     with pytest.raises(ValueError, match='recent'):
         data.jpeg('raw')
+
+
+def test_debug_preview_subscription_tracks_http_demand(monkeypatch):
+    """Polling may start from a miss, and idle panels stop receiving debug pixels."""
+    clock = [20.0]
+    monkeypatch.setattr('malbut_bringup.web_panel.time.monotonic', lambda: clock[0])
+    data = PanelData()
+    bridge = SimpleNamespace(
+        data=data, _debug_subscription=None, node=Mock(), topics={'debug_topic': '/preview'},
+    )
+    RosBridge._refresh_debug_subscription(bridge, object())
+    bridge.node.create_subscription.assert_not_called()
+    with pytest.raises(ValueError, match='recent'):
+        data.jpeg('debug')
+    RosBridge._refresh_debug_subscription(bridge, object())
+    assert bridge._debug_subscription is bridge.node.create_subscription.return_value
+    clock[0] += 5.1
+    RosBridge._refresh_debug_subscription(bridge, object())
+    bridge.node.destroy_subscription.assert_called_once()
+    assert bridge._debug_subscription is None
 
 
 def test_jpeg_accepts_rgb_row_padding():

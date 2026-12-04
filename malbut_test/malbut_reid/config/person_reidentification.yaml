@@ -22,7 +22,8 @@
     reid_refresh_interval_frames: 3
     reid_minimum_crop_width: 16
     reid_minimum_crop_height: 32
-    tracker_high_threshold: 0.45
+    # Same strength as the public YOLO stream for new tracks.
+    tracker_high_threshold: 0.50
     tracker_low_threshold: 0.15
     tracker_iou_threshold: 0.30
     tracker_max_missed_frames: 15

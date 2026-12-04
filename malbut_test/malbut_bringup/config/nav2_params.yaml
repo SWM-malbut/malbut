@@ -55,6 +55,9 @@ amcl:
     z_short: 0.05
     scan_topic: /scan_raw
     set_initial_pose: False
+    # A lifecycle reset can change the map's origin. Wait for an explicit
+    # seed rather than reusing the previous map's particle mean.
+    always_reset_initial_pose: True
     initial_pose:
       x: 0.0
       y: 0.0

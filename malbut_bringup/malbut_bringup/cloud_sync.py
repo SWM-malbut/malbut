@@ -549,6 +549,8 @@ def state_payload(snapshot, map_info, maps, observed_at=None, navigation=None):
         'map': Path(localization['map']).name if localization.get('map') else None,
         'message': str(localization.get('message') or '')[:512],
     }
+    if localization.get('local_only') is True:
+        runtime['localization']['local_only'] = True
     mode = runtime.get('mode') if runtime.get('state') not in ('STOPPED', 'ERROR') else None
     servers = snapshot.get('servers', {})
     pose = map_info.get('pose') if map_info.get('active') else None

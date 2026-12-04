@@ -6,7 +6,7 @@
  * (autoslam 임무, runtime_start navigation, map_delete, manual_move)을 그대로 쓴다.
  */
 import { useCallback, useEffect, useState } from "react";
-import type { ManualVelocity, RobotOperation } from "../robot-contract";
+import { BLANK_MAP_ID, type ManualVelocity, type RobotOperation } from "../robot-contract";
 import { newMapNames, twoDigits } from "../robot-map-names";
 import { useManualDrive } from "./managed-robot-tools";
 import type { RobotSnapshot } from "./robot-map-panel";
@@ -106,6 +106,7 @@ export function RealRobotMapManager({
   const maps = savedMaps(target);
   const running = runtime.state === "RUNNING";
   const switching = localization.mode === "SWITCHING";
+  const localOnly = localization.local_only === true;
   const inUse = runtime.mode === "navigation" && typeof runtime.map === "string" ? runtime.map : "";
   const autoslam = latestAutoslam(target);
   const mapping = Boolean(autoslam && ACTIVE.has(autoslam.state));
@@ -137,7 +138,7 @@ export function RealRobotMapManager({
   };
 
   const shownName = (map: string) => labels[map] ?? maps.find((item) => item.id === map)?.name ?? map.replace(/\.ya?ml$/, "");
-  const current = inUse && maps.some((item) => item.id === inUse) ? inUse : "";
+  const current = !localOnly && inUse && maps.some((item) => item.id === inUse) ? inUse : "";
   // The map being made: named here before AutoSLAM started, not listed by the robot yet.
   const making = Object.keys(labels).filter((file) => !maps.some((item) => item.id === file)).sort().at(-1) ?? "";
 
@@ -146,7 +147,6 @@ export function RealRobotMapManager({
   const madeFile = made.map_yaml ? made.map_yaml.split("/").at(-1) ?? "" : "";
   const done = autoslam?.state === "SUCCEEDED" && madeFile && maps.some((item) => item.id === madeFile) &&
     madeFile !== current ? madeFile : "";
-  // After a stop or failure the robot is on the empty default map until a map is chosen.
   const failed = autoslam && ["ABORTED", "REJECTED", "ERROR"].includes(autoslam.state) && !current;
   const stopped = autoslam?.state === "CANCELED" && !current;
   const progress = yamlFields(record(autoslam?.feedback).feedback_yaml);
@@ -160,9 +160,9 @@ export function RealRobotMapManager({
     if (!(await saveLabel(`${stem}.yaml`, name))) return;
     await sendCommand("mission_start", { capability: "autoslam", arguments: { map_name: stem } });
   };
-  // 지도를 바꾸면 말벗이 위치를 찾으며 제자리에서 돌 수 있다(malbut_bringup README · 저장 지도 주행).
   const switchToMap = (map: string) => {
-    if (window.confirm(`'${shownName(map)}' 지도로 바꿀까요? 말벗이 위치를 찾으며 제자리에서 한 바퀴 돌 수 있어요. 주변을 비워 주세요.`)) {
+    const name = map === BLANK_MAP_ID ? "빈 지도" : shownName(map);
+    if (window.confirm(`'${name}' 지도를 적용할까요?`)) {
       void sendCommand("runtime_start", { mode: "navigation", map });
     }
   };
@@ -177,17 +177,16 @@ export function RealRobotMapManager({
     text: "지도 만들기와 지도 바꾸기는 주행 시스템이 켜져 있을 때 쓸 수 있어요. 말벗을 다시 켜면 자동으로 켜져요.",
   } : switching ? {
     tone: "info", title: "지도를 바꾸고 있어요",
-    text: "새 지도에서 말벗의 위치를 찾는 중이에요. 그동안 목적지 보내기·순찰은 잠시 쓸 수 없어요.",
+    text: "지도를 적용하는 중이에요. 그동안 목적지 보내기·순찰은 잠시 쓸 수 없어요.",
   } : done ? {
     tone: "ok", title: "새 지도를 만들었어요",
-    // After AutoSLAM the robot is on the empty default map until a saved map is chosen.
-    text: `${shownName(done)}${made.known_area_m2 ? ` · 알아낸 면적 ${Math.round(Number(made.known_area_m2))}㎡` : ""}. 이 지도를 쓰려면 고르세요. 고르기 전까지는 빈 지도라 목적지 보내기·순찰을 쓸 수 없어요.`,
+    text: `${shownName(done)}${made.known_area_m2 ? ` · 알아낸 면적 ${Math.round(Number(made.known_area_m2))}㎡` : ""}. 이 지도를 쓰려면 고르세요.`,
   } : failed ? {
     tone: "danger", title: "지도를 만들지 못했어요",
-    text: "그린 지도는 저장되지 않았어요. 지금은 빈 지도라, 다시 시작하거나 아래 목록에서 쓰던 지도를 골라 주세요.",
+    text: "이번 지도는 저장되지 않았어요. 다시 만들거나 기존 지도를 선택할 수 있어요.",
   } : stopped ? {
     tone: "neutral", title: "지도 만들기를 멈췄어요",
-    text: "그린 지도는 저장되지 않았어요. 지금은 빈 지도라, 아래 목록에서 쓰던 지도를 골라 주세요.",
+    text: "이번 지도는 저장되지 않았어요.",
   } : null;
   const sorted = [...maps].sort((left, right) => (right.savedAt ?? "").localeCompare(left.savedAt ?? ""));
 
@@ -196,7 +195,7 @@ export function RealRobotMapManager({
       <article className="ui-card ui-map-summary">
         <div>
           <span>지금 쓰는 지도</span>
-          <strong>{!running ? "—" : switching ? "바꾸는 중" : current ? shownName(current) : "없음 (빈 기본 지도)"}</strong>
+          <strong>{!running ? "—" : switching ? "바꾸는 중" : localOnly ? "빈 지도" : current ? shownName(current) : "없음 (기본 지도)"}</strong>
         </div>
         <div>
           <span>저장된 방</span>
@@ -247,6 +246,14 @@ export function RealRobotMapManager({
 
       <article className="ui-card ui-map-list robot-saved-maps">
         <h2>저장 지도 {maps.length}개</h2>
+        <div className="robot-saved-map">
+          <div className="robot-saved-map-head">
+            <span><strong>빈 지도</strong><small>저장 지도 없이 사용 · 위치 보정과 순찰은 사용할 수 없어요.</small></span>
+            {localOnly && <span className="ui-badge is-ok">사용 중</span>}
+          </div>
+          {!localOnly && <button type="button" className="ui-button ui-small" onClick={() => switchToMap(BLANK_MAP_ID)}
+            disabled={!isOwner || !online || !running || mapping || switching || driveActive || commandActive || busy}>빈 지도 쓰기</button>}
+        </div>
         {sorted.map((map) => {
           const used = map.id === current && !switching;
           const canChange = isOwner && online && running && !used && !mapping && !switching && !commandActive && !busy;

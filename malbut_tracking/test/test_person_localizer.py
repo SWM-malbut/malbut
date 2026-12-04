@@ -1,6 +1,8 @@
 """Check preserved RGB-D projection and independent diagnostic timing."""
 
+import math
 from types import MethodType, SimpleNamespace
+from threading import Lock
 from unittest.mock import Mock
 
 from cv_bridge import CvBridge
@@ -53,11 +55,13 @@ def _fixture(depth_value=2.0):
         _detections_3d_publisher=SimpleNamespace(publish=published.append),
         _processing_trace_publisher=SimpleNamespace(publish=traces.append),
         _make_detection_3d=PersonLocalizerNode._make_detection_3d,
+        _preview_requested=lambda: params['publish_debug_image'],
+        _queue_debug=Mock(),
     )
     node._make_detections_3d = MethodType(
         PersonLocalizerNode._make_detections_3d, node,
     )
-    return node, AlignedImages(rgb, depth), params, published, traces, healthy
+    return node, AlignedImages.capture(rgb, depth, True), params, published, traces, healthy
 
 
 def _identity(images):
@@ -106,6 +110,8 @@ def test_idle_clears_frame_sync_queues_and_resumes_with_new_subscriptions():
     node._output_frame = ''
     node._tf_listener = None
     node._processing_enabled = True
+    node._debug_lock = Lock()
+    node._debug_epoch = 0
     node._rgb_depth_sync = SimpleNamespace(queues=[{1: 'rgb'}, {1: 'depth'}])
     node._identity_sync = SimpleNamespace(queues=[{1: 'pair'}, {1: 'identity'}])
     for name in ('_rgb_subscription', '_depth_subscription', '_identities'):
@@ -131,6 +137,14 @@ def test_far_depth_preserves_existing_bearing_only_observation():
     params['enable_bearing_only_fallback'] = False
     PersonLocalizerNode._on_observation(node, images, _identity(images))
     assert output[1].detections == []
+
+
+@pytest.mark.parametrize('depth_value', [0.0, float('nan'), float('inf')])
+def test_unknown_depth_does_not_manufacture_a_far_bound(depth_value):
+    """A missing sensor return supplies a ray but no metric lower bound."""
+    node, images, _, output, _, _ = _fixture(depth_value=depth_value)
+    PersonLocalizerNode._on_observation(node, images, _identity(images))
+    assert math.isinf(output[0].detections[0].results[0].pose.covariance[14])
 
 
 @pytest.mark.parametrize('trace_first', [True, False])
@@ -175,10 +189,27 @@ def test_frame_mismatch_does_not_project_a_different_camera():
 def test_debug_pixels_show_the_upstream_person_id():
     node, images, _, _, _, _ = _fixture()
     bgr = node._bridge.imgmsg_to_cv2(images.rgb, desired_encoding='bgr8')
-    depth = node._bridge.imgmsg_to_cv2(images.depth)
     people = [PersonBox('person-7', BoundingBox(310, 200, 350, 300), 0.9)]
     drawn = PersonLocalizerNode._draw_debug_image(
-        node, bgr, depth, images.depth.encoding, people,
+        node, bgr, people, {'person-7': 2.0},
     )
     assert np.count_nonzero(drawn) > 0
     assert np.count_nonzero(bgr) == 0
+
+
+def test_preview_reuses_the_range_measured_for_tracking():
+    """The renderer receives the range already computed in the projection."""
+    node, images, params, output, _, _ = _fixture()
+    params['publish_debug_image'] = True
+    PersonLocalizerNode._on_observation(node, images, _identity(images))
+    _, people, ranges = node._queue_debug.call_args.args
+    assert ranges == {people[0].track_id: output[0].detections[0].bbox.center.position.z}
+
+
+def test_sync_keeps_pixels_only_for_active_preview():
+    """RGB metadata still keys exact-time matching without the RGB payload."""
+    _, images, _, _, _, _ = _fixture()
+    pair = AlignedImages.capture(images.rgb, images.depth, False)
+    assert pair.rgb is None
+    assert pair.header == images.header
+    assert (pair.width, pair.height) == (images.width, images.height)

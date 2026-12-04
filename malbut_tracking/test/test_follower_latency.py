@@ -4,12 +4,13 @@ import time
 from types import MethodType, SimpleNamespace
 from unittest.mock import Mock
 
-from geometry_msgs.msg import TransformStamped
+from geometry_msgs.msg import PoseStamped, TransformStamped
 from malbut_interfaces.action import FollowPerson
 from malbut_interfaces.msg import LidarClusterArray
 import pytest
 import rclpy
 from rclpy.context import Context
+from std_msgs.msg import String
 from tf2_ros import Buffer, TransformException
 from vision_msgs.msg import Detection3D, Detection3DArray, ObjectHypothesisWithPose
 
@@ -17,21 +18,51 @@ from malbut_tracking.geometry import Point2D
 from malbut_tracking.person_follower_node import FollowState, PersonFollowerNode
 
 
+def test_blank_map_state_only_resets_tracks_when_map_source_changes():
+    follower = SimpleNamespace(
+        _map_source=('amcl', 'home.yaml'), _local_only=False,
+        _obstacle_tracker=Mock(), _last_lidar_input_stamp_s=4.0,
+        _latest_global_costmap=object(),
+    )
+    receive = PersonFollowerNode._on_localization_state
+    receive(follower, String(data='{"source":"amcl","map":"home.yaml","ready":true}'))
+    follower._obstacle_tracker.reset.assert_not_called()
+    receive(follower, String(data='{"source":"amcl","map":"blank.yaml","local_only":true}'))
+    assert follower._local_only
+    assert follower._last_lidar_input_stamp_s is None
+    assert follower._latest_global_costmap is None
+    follower._obstacle_tracker.reset.assert_called_once()
+    receive(follower, String(data='{"source":"slam","map":null,"local_only":false}'))
+    assert not follower._local_only
+    assert follower._obstacle_tracker.reset.call_count == 2
+
+
 def _follower():
     parameters = {
         'minimum_confidence': 0.2,
+        'acquisition_minimum_confidence': 0.5,
+        'camera_label_gate_m': 0.4,
+        'maximum_person_speed_mps': 2.0,
+        'lidar_reassociation_max_distance_m': 1.5,
         'prediction_horizon_s': 0.4,
         'observation_loss_debounce_s': 0.75,
+        'visible_target_forget_s': 3.0,
         'sensor_transform_queue_timeout_s': 0.30,
+        'camera_lidar_fusion_freshness_s': 0.40,
+        'camera_lidar_extent_padding_m': 0.15,
+        'camera_lidar_range_gate_m': 1.0,
     }
     follower = SimpleNamespace(
         _global_frame='map', _odometry_frame='odom', _robot_frame='base',
         _target_mode=FollowPerson.Goal.VISIBLE_PERSON,
+        _state=FollowState.TRACKING,
         _target_person_id='', _detector_track_id=None,
         _active_goal=object(), _last_camera_source_stamp_ns=None,
         _last_camera_frame_s=3.0, _detection_transform_pending=False,
         _now_seconds=Mock(return_value=20.0),
-        _camera_estimator=SimpleNamespace(predict=Mock(return_value=None)),
+        _camera_estimator=SimpleNamespace(estimate=None, predict=Mock(return_value=None)),
+        _last_lidar_input_stamp_s=None, _pending_camera_identity=None,
+        _last_camera_seen_s=None, _obstacle_tracker=SimpleNamespace(target=None),
         _warn_periodically=Mock(), _accept_map_target=Mock(),
         _apply_tracking_motion=Mock(),
         get_parameter=lambda name: SimpleNamespace(value=parameters[name]),
@@ -61,7 +92,7 @@ def _receiving_follower():
     """Run actual acceptance and loss policy with inert motion and publishers."""
     follower = _follower()
     for name in ('_select_target_observation', '_message_stamp_nanoseconds',
-                 '_accept_map_target', '_arm_loss_timer'):
+                 '_accept_map_target', '_arm_loss_timer', '_check_visible_target_loss'):
         setattr(follower, name, MethodType(getattr(PersonFollowerNode, name), follower))
     follower._pending_detection = None
     follower._pending_detection_received_s = None
@@ -71,7 +102,8 @@ def _receiving_follower():
     follower._camera_lidar_fusion = Mock(return_value=None)
     follower._camera_estimator.update = Mock(
         return_value=SimpleNamespace(velocity=Point2D(0.0, 0.0)))
-    follower._obstacle_tracker = SimpleNamespace(target=None, bind=Mock(return_value=None))
+    follower._obstacle_tracker = SimpleNamespace(
+        target=None, target_prediction_valid_until=None, bind=Mock(return_value=None))
     follower._observed_track_id = 'person-1'
     follower._state = FollowState.TRACKING
     follower._settings = SimpleNamespace(observation_loss_debounce_s=0.75)
@@ -82,7 +114,9 @@ def _receiving_follower():
     follower._target_pose_publisher = Mock()
     follower._path_planner = Mock()
     follower._nav2 = SimpleNamespace(mode=None, cancel=Mock())
-    follower._reset_recovery = Mock()
+    follower._visible_target_missing_since_s = None
+    follower._reset_recovery = Mock(side_effect=lambda: setattr(
+        follower, '_visible_target_missing_since_s', None))
     follower._set_state = lambda state: setattr(follower, '_state', state)
     follower._publish_track_markers = Mock()
     follower._publish_feedback = Mock()
@@ -97,6 +131,53 @@ def _map_detection_at(stamp_s):
     stamp_ns = round(stamp_s * 1_000_000_000)
     message.header.stamp.sec, message.header.stamp.nanosec = divmod(stamp_ns, 1_000_000_000)
     return message
+
+
+def test_missing_range_preserves_the_last_metric_pose():
+    """A current RGB observation may steer alignment, never the metric estimate."""
+    follower = _receiving_follower()
+    follower._accept_camera_bearing = MethodType(
+        PersonFollowerNode._accept_camera_bearing, follower,
+    )
+    follower._reset_tracking_plan_cadence = Mock()
+    follower._cancel_tracking_retry = Mock()
+    follower._record_observed_bearing = Mock()
+    follower._align_with_target = Mock()
+    pose = PoseStamped()
+    pose.header.frame_id = 'map'
+    pose.pose.position.x = 0.8
+    follower._last_target_pose = pose
+    follower._detector_track_id = '0'
+    message = _map_detection_at(20.0)
+    detection = message.detections[0]
+    detection.bbox.center.position.x = 3.0
+    detection.results[0].pose.covariance[14] = float('inf')
+    follower._is_bearing_only.return_value = True
+
+    PersonFollowerNode._on_detections(follower, message)
+
+    assert follower._last_target_pose is pose
+    follower._camera_estimator.update.assert_not_called()
+    follower._target_pose_publisher.publish.assert_not_called()
+    follower._align_with_target.assert_called_once_with(0.0)
+    follower._apply_tracking_motion.assert_not_called()
+
+
+def test_fusion_rejects_a_lidar_track_from_a_stopped_sensor():
+    """Zero misses alone does not make a LiDAR observation current."""
+    follower = _follower()
+    follower._fusion_stamps_match = MethodType(
+        PersonFollowerNode._fusion_stamps_match, follower,
+    )
+    track = SimpleNamespace(
+        confirmed=True, misses=0, extent_m=0.2, stamp_seconds=19.4,
+        position=Point2D(2.0, 0.0), track_id=3,
+    )
+    follower._obstacle_tracker.tracks = [track]
+    args = (follower, Point2D(0.0, 0.0), Point2D(2.1, 0.0), 20.0)
+    assert PersonFollowerNode._camera_lidar_fusion(*args) is None
+    track.stamp_seconds = 19.9
+    assert PersonFollowerNode._camera_lidar_fusion(*args) == (track, Point2D(2.0, 0.0))
 
 
 def _set_static_transform(buffer, parent, child, x=0.0):
@@ -197,6 +278,46 @@ def test_old_lidar_frame_is_rejected_before_tracker_and_motion_updates():
     assert not follower._obstacle_tracker.mock_calls
     follower._accept_map_target.assert_not_called()
     follower._apply_tracking_motion.assert_not_called()
+
+
+@pytest.mark.parametrize('local_only, observed, mode, guess', [
+    (True, False, FollowPerson.Goal.VISIBLE_PERSON, False),
+    (True, True, FollowPerson.Goal.VISIBLE_PERSON, False),
+    (False, False, FollowPerson.Goal.VISIBLE_PERSON, False),
+    (False, True, FollowPerson.Goal.VISIBLE_PERSON, False),
+    (False, False, FollowPerson.Goal.REGISTERED_PERSON, True),
+])
+def test_visible_person_continues_only_the_existing_lidar_track(local_only, observed, mode, guess):
+    follower = _follower()
+    label = SimpleNamespace(track=SimpleNamespace(confirmed=True))
+    follower._local_only = local_only
+    follower._target_mode = mode
+    follower._tracking_source = 'camera'
+    follower._fresh_precise_camera_position = Mock(return_value=None)
+    follower._lidar_candidate_center = Mock(return_value=None)
+    follower._obstacle_tracker = Mock()
+    follower._obstacle_tracker.update.return_value = label if observed else None
+    follower._rebind_unique_moving_lidar_target = Mock(return_value=label)
+    follower._bind_predicted_lidar_target = Mock()
+    follower._publish_track_markers = Mock()
+    follower._accept_lidar_proximity = Mock(return_value=False)
+    follower._accept_lidar_continuation = Mock()
+    message = LidarClusterArray()
+    message.header.frame_id = 'map'
+    message.header.stamp.sec = 20
+
+    PersonFollowerNode._on_lidar_clusters(follower, message)
+
+    if not guess:
+        follower._rebind_unique_moving_lidar_target.assert_not_called()
+        follower._bind_predicted_lidar_target.assert_not_called()
+    else:
+        follower._rebind_unique_moving_lidar_target.assert_called_once()
+    if observed or guess:
+        follower._accept_lidar_continuation.assert_called_once_with(
+            label, 20_000_000_000, allow_camera_negative_rebind=guess)
+    else:
+        follower._accept_lidar_continuation.assert_not_called()
 
 
 def test_accepted_delayed_camera_frame_keeps_its_original_observation_time():
@@ -349,6 +470,122 @@ def test_early_loss_timer_only_rearms_the_remaining_deadline():
     assert abs(follower._loss_timer.timer_period_ns - 150_000_000) <= 1
     follower._loss_timer.reset.assert_called_once_with()
     follower._begin_loss_recovery.assert_not_called()
+
+
+def test_prediction_holds_old_identity_then_new_camera_target_is_acquired():
+    follower = _receiving_follower()
+    follower._reset_tracked_target = MethodType(PersonFollowerNode._reset_tracked_target, follower)
+    follower._reset_goal_pullback = Mock()
+    follower._cancel_tracking_retry = Mock()
+    follower._obstacle_tracker.clear_selection = Mock()
+    follower._camera_estimator.reset = Mock()
+    follower.get_logger = Mock()
+    old_goal = follower._active_goal
+    follower._motion_generation = 3
+    follower._detector_track_id = 'old'
+    follower._last_target_received_s = 20.0
+    follower._camera_estimator.estimate = SimpleNamespace(stamp_seconds=20.0)
+    follower._obstacle_tracker.target_prediction_valid_until = 23.0
+    follower._now_seconds.return_value = 20.75
+
+    PersonFollowerNode._on_loss_timer(follower)
+    assert follower._state == FollowState.RECOVERING
+    assert follower._last_target_received_s == 20.0
+    assert follower._visible_target_missing_since_s is None
+    assert follower._loss_timer.timer_period_ns == 2_250_000_000
+
+    follower._now_seconds.return_value = 23.0
+    PersonFollowerNode._on_loss_timer(follower)
+    assert follower._visible_target_missing_since_s == 23.0
+    assert follower._loss_timer.timer_period_ns == 3_000_000_000
+    follower._now_seconds.return_value = 25.99
+    PersonFollowerNode._on_loss_timer(follower)
+    assert follower._detector_track_id == 'old'
+    follower._nav2.cancel.assert_not_called()
+
+    follower._now_seconds.return_value = 26.0
+    PersonFollowerNode._on_loss_timer(follower)
+    assert follower._state == FollowState.IDLE
+    assert follower._active_goal is old_goal
+    assert follower._detector_track_id == ''
+    assert follower._last_camera_source_stamp_ns == 26_000_000_000
+    assert follower._motion_generation == 4
+    follower._nav2.cancel.assert_called_once()
+    follower._path_planner.cancel.assert_called_once()
+    follower._obstacle_tracker.clear_selection.assert_called_once()
+    follower._camera_estimator.reset.assert_called_once()
+
+    follower._now_seconds.return_value = 26.2
+    stale = _map_detection_at(26.1)
+    stale.detections[0].header.stamp.sec = 25
+    stale.detections[0].header.stamp.nanosec = 950_000_000
+    PersonFollowerNode._on_detections(follower, stale)
+    assert follower._state == FollowState.IDLE
+    follower._apply_tracking_motion.assert_not_called()
+
+    new = _map_detection_at(26.15)
+    new.detections[0].id = 'new'
+    PersonFollowerNode._on_detections(follower, new)
+    assert follower._state == FollowState.TRACKING
+    assert follower._detector_track_id == 'new'
+    assert follower._active_goal is old_goal
+
+
+def test_live_lidar_preserves_target_even_without_camera_through_old_deadline():
+    follower = _receiving_follower()
+    follower._record_observed_bearing = Mock()
+    follower._last_camera_seen_s = 20.0
+    follower._last_lidar_stamp_s = None
+    follower._last_target_received_s = 20.0
+    follower._detector_track_id = 'current'
+    for sample in range(1, 11):
+        now = 20.7 + 0.5 * sample
+        label = SimpleNamespace(stamp_seconds=now, track=SimpleNamespace(
+            confirmed=True, misses=0, position=Point2D(2., 0.), velocity=Point2D(0., 0.)))
+        follower._now_seconds.return_value = now
+        assert PersonFollowerNode._accept_lidar_continuation(follower, label, round(now * 1e9))
+        PersonFollowerNode._on_loss_timer(follower)
+        assert follower._last_target_received_s == now
+        assert follower._state == FollowState.TRACKING
+        assert follower._visible_target_missing_since_s is None
+    assert follower._detector_track_id == 'current'
+    follower._begin_loss_recovery.assert_not_called()
+
+
+def test_camera_prediction_age_not_cached_location_starts_absence_countdown():
+    follower = _receiving_follower()
+    follower._state = FollowState.RECOVERING
+    follower._camera_estimator.estimate = SimpleNamespace(stamp_seconds=20.0)
+
+    follower._check_visible_target_loss(20.2)
+    assert follower._visible_target_missing_since_s is None
+    assert follower._loss_timer.timer_period_ns == 200_000_000
+    follower._check_visible_target_loss(20.4)
+    assert follower._visible_target_missing_since_s == 20.4
+    assert follower._loss_timer.timer_period_ns == 3_000_000_000
+    follower._check_visible_target_loss(21.5)
+    assert follower._visible_target_missing_since_s == 20.4
+    assert follower._loss_timer.timer_period_ns == 1_900_000_000
+
+
+def test_confirmed_camera_return_discards_the_previous_absence_countdown():
+    follower = _receiving_follower()
+    follower._state = FollowState.RECOVERING
+    follower._detector_track_id = '0'
+    follower._last_target_received_s = 20.0
+    follower._visible_target_missing_since_s = 20.8
+    follower._now_seconds.return_value = 23.6
+
+    PersonFollowerNode._on_detections(follower, _map_detection_at(23.55))
+    assert follower._state == FollowState.TRACKING
+    assert follower._visible_target_missing_since_s is None
+    assert follower._last_target_received_s == 23.6
+
+    follower._now_seconds.return_value = 23.8  # Previous reset deadline.
+    PersonFollowerNode._on_loss_timer(follower)
+    assert follower._state == FollowState.TRACKING
+    assert follower._detector_track_id == '0'
+    assert follower._loss_timer.timer_period_ns == pytest.approx(550_000_000, abs=2)
 
 
 def test_real_follower_uses_latest_only_sensor_subscriptions(monkeypatch):

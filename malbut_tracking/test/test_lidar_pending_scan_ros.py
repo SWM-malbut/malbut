@@ -17,6 +17,7 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 from rclpy.time import Time
 from rosgraph_msgs.msg import Clock
 from sensor_msgs.msg import LaserScan
+from std_srvs.srv import SetBool
 from tf2_ros import TransformBroadcaster
 
 
@@ -34,6 +35,7 @@ def test_delayed_tf_keeps_one_waiting_scan_and_only_the_latest_successor(tmp_pat
         QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
     )
     scan_pub = node.create_publisher(LaserScan, '/pending_scan_test/scan', 10)
+    processing = node.create_client(SetBool, '/lidar_foreground_preprocessor/set_processing')
     broadcaster = TransformBroadcaster(node)
     received = []
     subscription = node.create_subscription(
@@ -85,6 +87,27 @@ def test_delayed_tf_keeps_one_waiting_scan_and_only_the_latest_successor(tmp_pat
         message.header.stamp = stamp(nanoseconds)
         message.transform.rotation.w = 1.0
         broadcaster.sendTransform(message)
+
+    def set_processing(enabled):
+        until(processing.service_is_ready)
+        result = processing.call_async(SetBool.Request(data=enabled))
+        until(result.done)
+        assert result.result().success
+        until(lambda: (map_pub.get_subscription_count() > 0) == enabled)
+        if enabled:
+            until(lambda: broadcaster.pub_tf.get_subscription_count() > 0)
+
+    def scan_with_transform(nanoseconds):
+        count = len(received)
+        clock(nanoseconds)
+        transform(nanoseconds)
+        scan(nanoseconds)
+        until(lambda: len(received) > count)
+        assert received[-1].header.stamp == stamp(nanoseconds)
+        return received[-1].clusters
+
+    def rebuild_count():
+        return log_path.read_text().count('Cached static distance field')
 
     try:
         with log_path.open('w') as log:
@@ -139,6 +162,34 @@ def test_delayed_tf_keeps_one_waiting_scan_and_only_the_latest_successor(tmp_pat
             assert received[2].header.stamp == stamp(20_050_000_000)
             spin_for(0.05)
             assert len(received) == 3
+
+            # The map is re-received after every wake, but a new stamp alone
+            # must not rebuild it or change foreground classification.
+            set_processing(False)
+            grid.header.stamp = stamp(21_000_000_000)
+            grid.info.map_load_time = grid.header.stamp
+            map_pub.publish(grid)
+            set_processing(True)
+            assert scan_with_transform(21_000_000_000)[0].point_count == 3
+            assert rebuild_count() == 1
+
+            # Same dimensions and origin, but newly occupied cells at the
+            # scan returns must be treated as map obstacles after wake-up.
+            set_processing(False)
+            for row in range(48, 53):
+                for column in range(58, 63):
+                    grid.data[row * 100 + column] = 100
+            map_pub.publish(grid)
+            set_processing(True)
+            until(lambda: rebuild_count() == 2)
+            assert not scan_with_transform(22_000_000_000)
+
+            # Identical occupancy bytes at a different origin cannot keep
+            # the old world-space obstacle position.
+            grid.info.origin.position.x = -4.0
+            map_pub.publish(grid)
+            until(lambda: rebuild_count() == 3)
+            assert scan_with_transform(23_000_000_000)[0].point_count == 3
     finally:
         if process is not None:
             process.terminate()

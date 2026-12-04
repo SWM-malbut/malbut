@@ -453,10 +453,16 @@ def test_robot_contains_only_shared_nodes_and_no_external_readiness_gate(launch_
     manager = _parameters(context, _nodes(actions, 'system_manager')[0])
     assert manager['ready_topic'] == ''
     assert 'localization_control' not in manager
+    assert manager['admission_check_service'] == '/malbut/runtime/check_saved_map'
+    assert tuple(manager['admission_guarded_capabilities']) == ('patrol', 'relocalize')
     assert manager['prepare_service_prefix'] == '/malbut/runtime/prepare/'
     runtime = _parameters(context, _nodes(actions, 'runtime_control')[0])
     assert runtime['initial_map'] == str(ROOT / 'malbut_bringup/config/default_map.yaml')
     assert runtime['default_map'] == runtime['initial_map']
+
+    context.extend_globals({'malbut_modular_bringup': True})
+    manager = _parameters(context, _nodes(launch_module._setup(context), 'system_manager')[0])
+    assert tuple(manager['disabled_capabilities']) == ('recovery',)
 
 
 @pytest.mark.parametrize('start_hardware', ['true', 'false'])
@@ -703,9 +709,21 @@ def test_tracking_reuses_detection_and_following_without_shared_drivers(launch_m
     detection, follower = includes
     assert detection['rgb_topic'] == '/camera/color'
     assert detection['reid_backend'] == 'osnet'
+    assert detection['projection_frame'] == ''
     assert follower['scan_topic'] == '/laser'
     assert follower['lidar_config'].endswith('malbut_tracking/config/lidar_foreground.yaml')
     assert 'config' not in follower  # Never shadow the child's YAML default with ''.
+
+
+def test_tracking_uses_optical_projection_in_gazebo(launch_module):
+    module = _load('tracking')
+    context = _context(module, use_sim_time='true')
+    detection = dict(_includes(module._setup(context))[0].launch_arguments)
+    assert detection['projection_frame'] == 'camera_depth_optical_frame'
+
+    context = _context(module, use_sim_time='true', projection_frame='another_optical_frame')
+    detection = dict(_includes(module._setup(context))[0].launch_arguments)
+    assert detection['projection_frame'] == 'another_optical_frame'
 
 
 def test_application_topic_wiring_and_manual_input_are_preserved(launch_module):

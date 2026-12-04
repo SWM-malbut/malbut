@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import type { RobotOperation } from "../robot-contract";
+import { BLANK_MAP_ID, type RobotOperation } from "../robot-contract";
 import type { RobotSnapshot } from "./robot-map-panel";
 import { VoiceAgentPanel } from "./voice-agent-panel";
 
@@ -45,7 +45,10 @@ export function ManagedRobotControls({ snapshot, isOwner, busy, sendCommand, goa
   const navigationReady = !recovering && !switching && running && runtime.mode === "navigation" && servers.manager === true;
   const mappingReady = !recovering && !switching && running && servers.manager === true && servers.autoslam === true;
   const inUse = !stopped && typeof runtime.map === "string" ? runtime.map : "";
+  const localOnly = localization.local_only === true;
   const knownMap = maps.some((map) => map.id === selectedMap);
+  const blankSelected = selectedMap === BLANK_MAP_ID;
+  const selectionInUse = blankSelected ? localOnly : selectedMap === inUse;
   const mission = (capability: string, args: Record<string, unknown>) => sendCommand("mission_start", { capability, arguments: args });
   const deleteMap = () => {
     if (window.confirm(`저장 지도 '${selectedMap}'을(를) 로봇에서 삭제할까요? 지도에 저장한 구역도 함께 지워지며 되돌릴 수 없습니다.`)) {
@@ -61,7 +64,7 @@ export function ManagedRobotControls({ snapshot, isOwner, busy, sendCommand, goa
       {Array.isArray(runtime.waiting) && runtime.waiting.length > 0 && <p>준비 대기: {runtime.waiting.join(", ")}</p>}
       {typeof localization.mode === "string" && <p>
         위치 추정: {LOCALIZATION_LABEL[localization.mode] ?? localization.mode}
-        {typeof localization.map === "string" ? ` · ${localization.map}` : ""}
+        {localOnly ? " · 빈 지도" : typeof localization.map === "string" ? ` · ${localization.map}` : ""}
         {localization.message ? ` · ${String(localization.message)}` : ""}
       </p>}
       <div className="robot-map-actions is-inline">
@@ -69,25 +72,21 @@ export function ManagedRobotControls({ snapshot, isOwner, busy, sendCommand, goa
           onClick={() => void sendCommand("runtime_start", { mode: "mapping" })}>
           Bringup 시작
         </button>
-        <button className="is-secondary"
-          disabled={disabled || !running || servers.manager !== true || switching || recovering}
-          onClick={() => void mission("recovery", {})}>
-          {recovering ? "Bringup 복구 중…" : "Bringup 복구"}
-        </button>
         <button className="is-secondary" disabled={disabled || stopped || runtime.state === "STOPPING"} onClick={() => void sendCommand("runtime_stop")}>Bringup 종료</button>
       </div>
-      <label>저장 지도
+      <label>사용 지도
         <select value={selectedMap} onChange={(event) => setSelectedMap(event.target.value)}>
           <option value="">지도를 선택하세요</option>
+          <option value={BLANK_MAP_ID}>빈 지도 (저장 지도 없이 사용){localOnly ? " (사용 중)" : ""}</option>
           {maps.map((map) => <option key={String(map.id)} value={String(map.id)}>
             {String(map.name || map.id)}{map.id === inUse ? " (사용 중)" : ""}
           </option>)}
         </select>
       </label>
       <div className="robot-map-actions">
-        <button disabled={disabled || recovering || switching || !knownMap || !(stopped || running) || selectedMap === inUse}
+        <button disabled={disabled || recovering || switching || !(knownMap || blankSelected) || !(stopped || running) || selectionInUse}
           onClick={() => void sendCommand("runtime_start", { mode: "navigation", map: selectedMap })}>
-          {stopped ? "Bringup 시작 (선택한 지도)" : "위치 추정 전환 (선택한 지도)"}
+          {stopped ? "Bringup 시작 (선택한 지도)" : "선택한 지도 적용"}
         </button>
         <button className="is-danger" disabled={disabled || !knownMap || selectedMap === inUse} onClick={deleteMap}>
           선택한 지도 삭제
@@ -96,7 +95,6 @@ export function ManagedRobotControls({ snapshot, isOwner, busy, sendCommand, goa
       <small>{stopped
         ? "준비만으로 자동 주행하지 않습니다."
         : "실행 중에는 재시작 없이 위치 추정만 바꿉니다. 이동 중인 작업이 있으면 거부합니다. 사용 중인 지도는 삭제할 수 없습니다."}</small>
-      <small>복구는 Bringup 순서대로 꺼진 실행 대상만 다시 켭니다. 정상 노드와 지도는 유지하며, 이전 주행을 자동 재개하지 않습니다.</small>
     </div>
     <div className="robot-map-panel-card managed-robot-controls">
       <h3>기능 실행</h3>

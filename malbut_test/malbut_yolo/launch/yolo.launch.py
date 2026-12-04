@@ -23,6 +23,7 @@ def generate_launch_description():
         DeclareLaunchArgument('start_enabled', default_value='true'),
         DeclareLaunchArgument('rgb_topic', default_value='/camera/color/image_raw'),
         DeclareLaunchArgument('detections_topic', default_value='/yolo/detections'),
+        DeclareLaunchArgument('tracking_detections_topic', default_value=''),
         DeclareLaunchArgument('namespace', default_value='yolo'),
         DeclareLaunchArgument('model_path', default_value=str(
             cache_root / 'malbut_perception/yolo26n.pt'
@@ -46,6 +47,9 @@ def generate_launch_description():
             'device': ParameterValue(LaunchConfiguration('device'), value_type=str),
             'opencv_num_threads': LaunchConfiguration('opencv_num_threads'),
             'processing_trace_topic': LaunchConfiguration('processing_trace_topic'),
+            'tracking_detections_topic': ParameterValue(
+                LaunchConfiguration('tracking_detections_topic'), value_type=str,
+            ),
         }],
         remappings=[('image_raw', LaunchConfiguration('rgb_topic')),
                     ('detections', LaunchConfiguration('detections_topic'))],

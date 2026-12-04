@@ -74,6 +74,8 @@ def test_small_heading_changes_accumulate_against_dispatched_heading(follower):
     align(follower, 1.06)
     follower._nav2.cancel.assert_not_called()
     align(follower, 1.12)
+    follower._nav2.cancel.assert_not_called()
+    align(follower, 1.21)
     follower._nav2.cancel.assert_called_once()
 
 
