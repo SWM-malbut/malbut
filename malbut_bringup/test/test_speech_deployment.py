@@ -129,13 +129,15 @@ def _without_resource_monitor(deployed):
          'from launch.actions import LogInfo,'),
         ("    startup = actions\n"
          "    if value('resource_monitor') == 'true':\n"
-         "        return record_first(startup, value('resource_log_root'), "
-         "value('resource_topic_mode'))\n"
+         "        return record_first(\n"
+         "            startup, value('resource_log_root'), value('resource_topic_mode'),\n"
+         "            interval=value('resource_interval_s'))\n"
          "    return startup\n", '    return actions\n'),
         ("        DeclareLaunchArgument('resource_monitor', default_value='true', "
          "choices=['true', 'false']),\n"
          "        DeclareLaunchArgument('resource_topic_mode', default_value='light',\n"
          "                              choices=['light', 'full']),\n"
+         "        DeclareLaunchArgument('resource_interval_s', default_value='5.0'),\n"
          "        DeclareLaunchArgument('resource_log_root',\n"
          "                              default_value=str(Path.home() / "
          "'.ros/malbut/resource_logs')),\n", ''),

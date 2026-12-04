@@ -8,13 +8,13 @@ the occupancy image, ROS map metadata and robot poses are never rewritten.
 """
 
 import hashlib
+import io
 import json
 import math
 import os
 from pathlib import Path
 import tempfile
 
-import cv2
 import numpy as np
 import yaml
 
@@ -29,6 +29,8 @@ def _fold(angle):
 
 def estimate_view(occupied, resolution):
     """Return an image-space rotation; weak or competing wall evidence keeps zero."""
+    import cv2
+
     height, width = occupied.shape
     scale = min(1.0, 1536 / max(height, width))
     image = np.asarray(occupied, dtype=np.uint8) * 255
@@ -90,9 +92,15 @@ def _source(map_yaml):
 
 def write_map_view(map_yaml):
     """Atomically store one alignment beside a saved map, without changing that map."""
+    from PIL import Image, UnidentifiedImageError
+
     path, metadata, content, signature = _source(map_yaml)
-    pixels = cv2.imdecode(np.frombuffer(content, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
-    if pixels is None:
+    try:
+        with Image.open(io.BytesIO(content)) as loaded:
+            pixels = np.asarray(loaded.convert('L'), dtype=np.uint8)
+    except (OSError, UnidentifiedImageError, ValueError) as error:
+        raise ValueError('saved map image cannot be read') from error
+    if pixels.size == 0:
         raise ValueError('saved map image cannot be read')
     resolution = float(metadata['resolution'])
     origin = metadata['origin']
@@ -110,6 +118,7 @@ def write_map_view(map_yaml):
     occupied = occupancy >= threshold
     if metadata.get('mode', 'trinary') == 'trinary':
         occupied &= pixels != 205  # Unknown cells are not walls.
+    import cv2
     try:
         view = estimate_view(occupied, resolution)
     except cv2.error as error:

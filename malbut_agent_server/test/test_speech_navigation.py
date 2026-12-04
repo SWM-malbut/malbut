@@ -272,7 +272,7 @@ def test_navigation_name_similarity_requires_one_close_source_candidate(
 def test_warm_map_binding_reuses_decoded_raster_but_detects_edits(catalog, monkeypatch):
     import os
     import time
-    import cv2
+    from malbut_agent_server import speech_navigation
 
     path, map_path, image, document = catalog
     past = time.time() - 10.0
@@ -282,13 +282,13 @@ def test_warm_map_binding_reuses_decoded_raster_but_detects_edits(catalog, monke
     # Warm cache once
     initial = targets.scene(str(map_path))
     decodes = []
-    original_imdecode = cv2.imdecode
+    original_decode = speech_navigation._decode_grayscale
 
-    def tracked_imdecode(*args, **kwargs):
+    def tracked_decode(*args, **kwargs):
         decodes.append(1)
-        return original_imdecode(*args, **kwargs)
+        return original_decode(*args, **kwargs)
 
-    monkeypatch.setattr(cv2, 'imdecode', tracked_imdecode)
+    monkeypatch.setattr(speech_navigation, '_decode_grayscale', tracked_decode)
     assert targets.names(str(map_path)) == ('거실',)
     assert targets.resolve('거실', str(map_path)).location == '거실'
     assert targets.scene(str(map_path)) == initial

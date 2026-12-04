@@ -97,19 +97,23 @@ def pose_message(pose, stamp):
 
 def map_geometry(map_file):
     """Return (width, height, resolution, origin x, origin y) of a saved map."""
-    import cv2
+    from PIL import Image, UnidentifiedImageError
     import yaml
 
     path = Path(map_file)
     metadata = yaml.safe_load(path.read_text(encoding='utf-8'))
     image = Path(metadata['image'])
-    pixels = cv2.imread(str(image if image.is_absolute() else path.parent / image),
-                        cv2.IMREAD_UNCHANGED)
-    if pixels is None:
+    image_path = image if image.is_absolute() else path.parent / image
+    try:
+        with Image.open(image_path) as loaded:
+            width, height = loaded.size
+    except (OSError, UnidentifiedImageError, ValueError) as error:
+        raise ValueError('cannot read the map image') from error
+    if width <= 0 or height <= 0:
         raise ValueError('cannot read the map image')
     if abs(float(metadata['origin'][2])) > 1e-6:
         raise ValueError('rotated map origins are not supported')
-    return _rounded(pixels.shape[1], pixels.shape[0], metadata['resolution'],
+    return _rounded(width, height, metadata['resolution'],
                     metadata['origin'][0], metadata['origin'][1])
 
 
@@ -211,9 +215,9 @@ class Relocalization(Node):
             String, LOCALIZATION_STATE_TOPIC, self._localization, latched, callback_group=group)
         self.create_subscription(
             OccupancyGrid, settings['map_topic'], self._map, latched, callback_group=group)
-        self.create_subscription(
-            LaserScan, settings['scan_topic'], self._scan, qos_profile_sensor_data,
-            callback_group=group)
+        self._scan_topic = settings['scan_topic']
+        self._callback_group = group
+        self._scan_subscription = None
         self.tf = Buffer()
         self.tf_listener = TransformListener(self.tf, self)
         self.client = self.create_client(GetState, '/amcl/get_state', callback_group=group)
@@ -236,10 +240,17 @@ class Relocalization(Node):
     def _start_observing(self):
         with self.lock:
             self.scan = None
+            if self._scan_subscription is None:
+                self._scan_subscription = self.create_subscription(
+                    LaserScan, self._scan_topic, self._scan, qos_profile_sensor_data,
+                    callback_group=self._callback_group)
 
     def _stop_observing(self):
         with self.lock:
             self.scan = None
+            subscription, self._scan_subscription = self._scan_subscription, None
+        if subscription is not None:
+            self.destroy_subscription(subscription)
 
     def _localization(self, message):
         try:

@@ -10,6 +10,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 import hashlib
+import io
 import json
 import math
 import os
@@ -20,8 +21,8 @@ from threading import Lock
 import time
 import unicodedata
 
-import cv2
 import numpy as np
+from PIL import Image, UnidentifiedImageError
 import yaml
 
 
@@ -146,6 +147,15 @@ def _read(path: Path, limit: int, code: str) -> bytes:
     if not content or len(content) > limit:
         raise NavigationTargetError(code)
     return content
+
+
+def _decode_grayscale(raw: bytes) -> np.ndarray | None:
+    try:
+        with Image.open(io.BytesIO(raw)) as loaded:
+            array = np.asarray(loaded.convert('L'), dtype=np.uint8)
+    except (OSError, UnidentifiedImageError, ValueError, Image.DecompressionBombError):
+        return None
+    return array if array.ndim == 2 and array.size > 0 else None
 
 
 def _label(value, code):
@@ -304,9 +314,9 @@ class NavigationTargets:
         scene = self.scene(active_map)
         path = _absolute_map(active_map, 'map_unavailable')
         metadata = _document(_read(path, MAX_MAP_BYTES, 'map_unavailable'))
-        raster = cv2.imdecode(np.frombuffer(_read(
+        raster = _decode_grayscale(_read(
             (path.parent / metadata['image']).resolve(), MAX_MAP_IMAGE_BYTES,
-            'map_unavailable'), dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+            'map_unavailable'))
         if raster is None:
             raise NavigationTargetError('map_unavailable')
         ox, oy, angle = scene['origin']
@@ -476,7 +486,7 @@ class NavigationTargets:
         if cached_content is not None:
             occupancy_revision, shape = cached_content
         else:
-            occupancy = cv2.imdecode(np.frombuffer(image_raw, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+            occupancy = _decode_grayscale(image_raw)
             if occupancy is None:
                 raise NavigationTargetError('catalog_invalid')
             shape = tuple(int(dim) for dim in occupancy.shape)
