@@ -162,7 +162,10 @@ class ManifestRegistry:
         message_class = _request_class(manifest)
         message = message_class()
         try:
-            set_message_fields(message, merged)
+            # set_message_fields mutates nested message sequences in place
+            # (converting dicts into ROS message objects); copy so stored
+            # arguments remain plain mappings for build_message().
+            set_message_fields(message, deepcopy(merged))
         except (
             AssertionError,
             AttributeError,
