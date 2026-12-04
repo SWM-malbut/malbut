@@ -138,8 +138,12 @@ def answer_patrol(runtime, request, memories, turns, summary, first_result, *, m
     context['patrol_observations_untrusted'] = _answer_evidence(result)
     value = request.to_dict()
     value['available_tools'] = []
+    followup_request = type(request).from_dict(value)
+    turn_image = getattr(request, 'turn_image', None)
+    if turn_image is not None and hasattr(followup_request, 'turn_image'):
+        followup_request = replace(followup_request, turn_image=turn_image)
     answer = runtime.provider.complete(
-        type(request).from_dict(value), list(memories), copy.deepcopy(list(turns)), [],
+        followup_request, list(memories), copy.deepcopy(list(turns)), [],
         conversation_summary=copy.deepcopy(summary), memory_context=context)
     answer.validate()
     if answer.decision.type == 'tool_call' or answer.memory_proposal is not None:
