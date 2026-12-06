@@ -17,7 +17,7 @@ import time
 from geometry_msgs.msg import PoseWithCovarianceStamped, TransformStamped
 from lifecycle_msgs.msg import State, Transition
 from lifecycle_msgs.srv import ChangeState, GetState
-from malbut_interfaces.action import Relocalize
+from malbut_interfaces.action import AutoSlam, FollowPerson, Patrol, Relocalize
 from malbut_interfaces.msg import SystemState
 from nav2_msgs.srv import LoadMap, ManageLifecycleNodes, SetInitialPose
 import rclpy
@@ -34,6 +34,11 @@ from rclpy.time import Time
 from tf2_ros import Buffer, TransformListener
 from .nav2_stack import MOTION_NODES, PLANNING_NODES
 from .map_selection import remember_map
+from .on_demand_modules import (
+    DEFAULT_IDLE_TIMEOUT_S, DEFAULT_START_TIMEOUT_S, MODULE_ACTION,
+    MODULE_FOR_CAPABILITY, MODULE_PROCESSING_GROUP, OnDemandModuleManager,
+    PROCESSING_GROUP_MODULE,
+)
 
 
 LOAD_MAP_SERVICE = '/malbut/localization/load_map'
@@ -72,6 +77,13 @@ PROCESSING_GROUPS = {
 }
 
 
+MODULE_ACTION_TYPES = {
+    'tracking': FollowPerson,
+    'patrol': Patrol,
+    'autoslam': AutoSlam,
+}
+
+
 def required_groups(capabilities, mapping_ready=False):
     """Return the union of fixed dependencies, including canceling missions."""
     needed = {group for capability in capabilities for group in PROFILES.get(capability, ())}
@@ -79,6 +91,21 @@ def required_groups(capabilities, mapping_ready=False):
     # Retain its dependencies through cleanup, even if manager demand ended.
     if mapping_ready:
         needed.update(('motion', 'planning'))
+    return needed
+
+
+def required_modules(capabilities, mapping=False, configured=frozenset()):
+    """Return configured on-demand modules needed for active capabilities or mapping."""
+    if not configured:
+        return set()
+    needed = {
+        MODULE_FOR_CAPABILITY[capability]
+        for capability in capabilities
+        if capability in MODULE_FOR_CAPABILITY
+        and MODULE_FOR_CAPABILITY[capability] in configured
+    }
+    if mapping and 'autoslam' in configured:
+        needed.add('autoslam')
     return needed
 
 
@@ -105,6 +132,21 @@ class RuntimeControl(Node):
         relocalize = self.declare_parameter('relocalize_action', '').value
         self._relocalize = (ActionClient(self, Relocalize, relocalize,
                                          callback_group=self.group) if relocalize else None)
+        on_demand_specs = self.declare_parameter('on_demand_specs', '').value
+        on_demand_idle_s = float(self.declare_parameter(
+            'on_demand_idle_timeout_s', DEFAULT_IDLE_TIMEOUT_S).value)
+        on_demand_start_s = float(self.declare_parameter(
+            'on_demand_start_timeout_s', DEFAULT_START_TIMEOUT_S).value)
+        self._on_demand = OnDemandModuleManager(
+            on_demand_specs,
+            idle_timeout_s=on_demand_idle_s,
+            start_timeout_s=on_demand_start_s,
+        )
+        self._module_actions = {
+            name: ActionClient(self, MODULE_ACTION_TYPES[name], MODULE_ACTION[name],
+                               callback_group=self.group)
+            for name in self._on_demand.configured_modules()
+        }
         self._lock = threading.Lock()
         self._data_lock = threading.Lock()
         self._report_lock = threading.Lock()
@@ -470,6 +512,22 @@ class RuntimeControl(Node):
             raise RuntimeError('map provider unavailable; select a valid map')
         # Navigation and feature input processing sleep. map_server/AMCL stay
         # active: particles, location, TF and fall geometry need no wake logic.
+        manager = getattr(self, '_on_demand', None)
+        configured_modules = manager.configured_modules() if manager is not None else frozenset()
+        needed_modules = required_modules(capabilities, self._mapping, configured_modules)
+        if manager is not None and configured_modules:
+            for module in sorted(needed_modules):
+                try:
+                    manager.ensure_started(
+                        module,
+                        is_ready=partial(self._module_ready, module),
+                        closing=lambda: self._closing,
+                    )
+                    self._ready_groups.add(f'module:{module}')
+                except Exception as error:
+                    self._group_errors[f'module:{module}'] = str(error)
+                    if self._uncertain or self._closing:
+                        raise
         for group in ('motion', 'planning'):
             if group not in needed:
                 continue
@@ -490,6 +548,16 @@ class RuntimeControl(Node):
                 if self._uncertain:
                     raise  # Never overlap an unconfirmed lifecycle command.
         for group in PROCESSING_GROUPS:
+            owner_module = PROCESSING_GROUP_MODULE.get(group)
+            if (manager is not None and owner_module in configured_modules
+                    and not manager.is_running(owner_module)):
+                if group in needed:
+                    self._group_errors[group] = self._group_errors.get(
+                        f'module:{owner_module}',
+                        f'{owner_module}: on-demand module is not running')
+                    continue
+                self._clear_processing_state(group)
+                continue
             try:
                 if group in needed:
                     self._process_group(group, True)
@@ -519,10 +587,64 @@ class RuntimeControl(Node):
                         self._group_errors[group] = str(error)
                         if self._uncertain:
                             raise
+            if manager is not None and configured_modules:
+                manager.mark_needed(needed_modules)
         self._synced_demand = demand
         if self._group_errors:
             self._sync_retry_at = time.monotonic() + 1.0
         self._report_usage()
+
+    def _module_ready(self, module):
+        action = getattr(self, '_module_actions', {}).get(module)
+        if action is not None and not action.server_is_ready():
+            return False
+        group = MODULE_PROCESSING_GROUP.get(module)
+        if group is not None:
+            for service in PROCESSING_GROUPS[group]:
+                client = self._processing_clients.get(service)
+                if client is not None and not client.service_is_ready():
+                    return False
+        return True
+
+    def _clear_processing_state(self, group):
+        for service in PROCESSING_GROUPS[group]:
+            self._processing_active[service] = False
+            self._processing_pending.pop(service, None)
+
+    def _capability_requirements(self, capability):
+        requirements = list(PROFILES[capability])
+        manager = getattr(self, '_on_demand', None)
+        module = MODULE_FOR_CAPABILITY.get(capability)
+        if manager is not None and module and module in manager.configured_modules():
+            requirements.append(f'module:{module}')
+        return tuple(requirements)
+
+    def _reap_idle_modules(self):
+        manager = getattr(self, '_on_demand', None)
+        if manager is None or not manager.configured_modules():
+            return
+        capabilities = self._capabilities_now()
+        protected = required_modules(capabilities, self._mapping, manager.configured_modules())
+        for group, owner in PROCESSING_GROUP_MODULE.items():
+            if group in self._group_errors or any(
+                self._processing_active.get(service) for service in PROCESSING_GROUPS[group]
+            ):
+                protected.add(owner)
+        if not manager.has_expired_idle(protected=protected):
+            return
+        stopped = manager.reap_idle(protected=protected)
+        if stopped:
+            for module in stopped:
+                group = MODULE_PROCESSING_GROUP.get(module)
+                if group is not None:
+                    self._clear_processing_state(group)
+                self._ready_groups.discard(f'module:{module}')
+            self._report_usage()
+
+    def _stop_on_demand_modules(self):
+        manager = getattr(self, '_on_demand', None)
+        if isinstance(manager, OnDemandModuleManager):
+            manager.stop_all()
 
     def _process_group(self, group, enabled, *, wait=True):
         services = PROCESSING_GROUPS[group]
@@ -626,7 +748,7 @@ class RuntimeControl(Node):
         if self._closing:
             return
         error = error or '; '.join(self._group_errors.values())
-        self._publish_report(self._usage, {
+        payload = {
             'ready': (self._initialized and not self._uncertain and not error
                       and (self._map_initialized or self._mapping_ready)),
             'error': error, 'active_groups': sorted(
@@ -635,7 +757,12 @@ class RuntimeControl(Node):
                    if any(self._processing_active[service] for service in services)]),
             'capabilities': sorted(self._capabilities_now()),
             'localization_active': self._localization_active,
-        })
+        }
+        manager = getattr(self, '_on_demand', None)
+        if manager is not None and manager.configured_modules():
+            payload['active_modules'] = manager.active_modules()
+            payload['on_demand_modules'] = sorted(manager.configured_modules())
+        self._publish_report(self._usage, payload)
 
     def _publish_report(self, publisher, payload):
         with self._report_lock:
@@ -695,6 +822,8 @@ class RuntimeControl(Node):
                 with self._data_lock:
                     self._verify_requested = True
                 self._reconcile_demand()
+            if self._initialized and not self._uncertain:
+                self._reap_idle_modules()
         except Exception as error:
             if not self._closing:
                 self.get_logger().error(str(error))
@@ -708,12 +837,17 @@ class RuntimeControl(Node):
         # holding the transition callback group or parking an executor worker.
         # Only the existing state-change handler performs dependency changes.
         future = Future()
+        timeout = self.timeout
+        manager = getattr(self, '_on_demand', None)
+        module = MODULE_FOR_CAPABILITY.get(capability)
+        if manager is not None and module and module in manager.configured_modules():
+            timeout = max(timeout, manager.start_timeout_s + 5.0)
         with self._data_lock:
             self._verify_requested = True
             # Do not let an earlier cached success resolve this new request
             # before its endpoints have been checked again.
             self._preparations.append(
-                (capability, response, time.monotonic() + self.timeout, future))
+                (capability, response, time.monotonic() + timeout, future))
         self._demand_changed.trigger()
         self._resolve_preparations()
         try:
@@ -730,12 +864,13 @@ class RuntimeControl(Node):
                 # Keep resolved RPCs until their coroutine actually returned.
                 if future.done():
                     continue
+                requirements = self._capability_requirements(capability)
                 ready = (self._initialized and capability in self._capabilities
                          and (capability == 'recovery'
                               or (not self._uncertain and checked
                                   and all(group in self._ready_groups
-                                          for group in PROFILES[capability]))))
-                problem = error or (next((message for group in PROFILES[capability]
+                                          for group in requirements))))
+                problem = error or (next((message for group in requirements
                                           if (message := self._group_errors.get(group))), '')
                                     if checked else '')
                 failed = (problem or self._closing or self._uncertain
@@ -947,7 +1082,7 @@ def main(args=None):
     """Run the common dependency owner independently of optional modules."""
     rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
     node = RuntimeControl()
-    executor = MultiThreadedExecutor(num_threads=8)
+    executor = MultiThreadedExecutor(num_threads=4)
     executor.add_node(node)
     signaled = False
 
@@ -965,6 +1100,8 @@ def main(args=None):
         pass
     finally:
         node._closing = True
+        if isinstance(getattr(node, '_on_demand', None), OnDemandModuleManager):
+            node._stop_on_demand_modules()
         node._resolve_preparations()
         # Let awaited service callbacks send their final response before the
         # executor stops. Joining workers alone cannot resume a suspended RPC.

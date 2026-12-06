@@ -392,3 +392,89 @@ def test_rejects_missing_required_request_field(tmp_path) -> None:
         match='Missing required input field.*target_person_id',
     ):
         registry.parse_arguments(registry.get('follow_person'), '{}')
+
+
+def test_parse_arguments_preserves_nested_message_sequence_for_build_message(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    """Nested message lists (e.g. FollowWaypoints poses) survive parse -> build_message."""
+    import malbut_system_manager.manifest_registry as reg_mod
+
+    class _FakePose:
+        def __init__(self, frame_id: str) -> None:
+            self.frame_id = frame_id
+
+    class _FakeWaypointsGoal:
+        __slots__ = ('_poses',)
+        SLOT_TYPES = (None,)
+
+        def __init__(self) -> None:
+            self._poses = []
+
+        @classmethod
+        def get_fields_and_field_types(cls) -> dict[str, str]:
+            return {'poses': 'sequence<geometry_msgs/PoseStamped>'}
+
+        @property
+        def poses(self):
+            return self._poses
+
+        @poses.setter
+        def poses(self, value) -> None:
+            self._poses = value
+
+    class _FakeWaypoints:
+        Goal = _FakeWaypointsGoal
+
+    def mutating_set_message_fields(message, values) -> None:
+        poses = values['poses']
+        for idx, item in enumerate(poses):
+            if not isinstance(item, dict):
+                raise TypeError(f"Value {item!r} is expected to be a dictionary")
+            # Mirror rosidl_runtime_py.set_message_fields in-place list mutation.
+            poses[idx] = _FakePose(item['header']['frame_id'])
+        message.poses = poses
+
+    monkeypatch.setattr(reg_mod, 'set_message_fields', mutating_set_message_fields)
+    doc = {
+        'schema_version': 1,
+        'capability': {
+            'id': 'follow_waypoints',
+            'title': '여러 목적지 방문',
+            'description': '순서대로 방문한다.',
+        },
+        'command': {
+            'kind': 'ACTION',
+            'name': '/follow_waypoints',
+            'type': 'nav2_msgs/action/FollowWaypoints',
+        },
+        'input': {
+            'fields': {
+                'poses': {
+                    'type': 'geometry_msgs/PoseStamped[]',
+                    'description': '좌표 목록',
+                },
+            },
+        },
+        'execution': {
+            'mode': 'FOREGROUND',
+            'priority': 'NORMAL',
+            'resources': ['BASE'],
+        },
+    }
+    _write_manifest(tmp_path, doc, name='follow_waypoints.yaml')
+    registry = ManifestRegistry(
+        tmp_path,
+        action_resolver=lambda _: _FakeWaypoints,
+        service_resolver=lambda _: (_ for _ in ()).throw(ValueError('unused')),
+    )
+    manifest = registry.get('follow_waypoints')
+    stored, first_msg = registry.parse_arguments(
+        manifest,
+        'poses:\n- header:\n    frame_id: map\n',
+    )
+    assert isinstance(stored['poses'][0], dict)
+    assert first_msg.poses[0].frame_id == 'map'
+    rebuilt = registry.build_message(manifest, stored)
+    assert rebuilt.poses[0].frame_id == 'map'

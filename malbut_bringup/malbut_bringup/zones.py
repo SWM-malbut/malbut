@@ -217,10 +217,38 @@ def _unknown_map_cells(grid, metadata):
     return (occ >= free_thresh) & (occ <= occupied_thresh)
 
 
+def _dilate_ellipse(zone, radius):
+    """Exact elliptical binary dilation matching OpenCV MORPH_ELLIPSE without cv2."""
+    import numpy as np
+
+    if radius <= 0 or not np.any(zone):
+        return zone.copy()
+    ys, xs = np.nonzero(zone)
+    height, width = zone.shape
+    y0 = max(0, int(ys.min()) - radius)
+    y1 = min(height, int(ys.max()) + radius + 1)
+    x0 = max(0, int(xs.min()) - radius)
+    x1 = min(width, int(xs.max()) + radius + 1)
+    src = zone[y0:y1, x0:x1] > 0
+    sh, sw = src.shape
+    padded = np.pad(src, radius, mode='constant', constant_values=False)
+    out = np.zeros((sh, sw), dtype=bool)
+    for dy in range(-radius, radius + 1):
+        # Matches OpenCV getStructuringElement(MORPH_ELLIPSE, (2*r+1, 2*r+1)).
+        dx_max = int(round(radius * math.sqrt(max(0.0, 1.0 - (dy / radius) ** 2))))
+        row_y = radius + dy
+        for dx in range(-dx_max, dx_max + 1):
+            col_x = radius + dx
+            out |= padded[row_y:row_y + sh, col_x:col_x + sw]
+    result = np.zeros_like(zone)
+    result[y0:y1, x0:x1] = np.where(out, 255, 0).astype(np.uint8)
+    return result
+
+
 def build_mask(map_yaml, features, restricted_buffer_m=RESTRICTED_MARGIN_M):
     """Rasterize Zones on the saved map's grid; the highest cost wins."""
-    import cv2
     import numpy as np
+    from PIL import Image, ImageDraw, UnidentifiedImageError
 
     map_yaml = Path(map_yaml)
     metadata = yaml.safe_load(map_yaml.read_text(encoding='utf-8'))
@@ -231,8 +259,12 @@ def build_mask(map_yaml, features, restricted_buffer_m=RESTRICTED_MARGIN_M):
     image = Path(metadata['image'])
     if not image.is_absolute():
         image = map_yaml.parent / image
-    grid = cv2.imread(str(image), cv2.IMREAD_UNCHANGED)
-    if grid is None:
+    try:
+        with Image.open(image) as img:
+            grid = np.asarray(img)
+    except (OSError, UnidentifiedImageError, ValueError) as error:
+        raise ZoneError(f'cannot read map image {image}') from error
+    if grid.size == 0:
         raise ZoneError(f'cannot read map image {image}')
     height, width = grid.shape[:2]
     mask = np.zeros((height, width), dtype=np.uint8)
@@ -240,21 +272,22 @@ def build_mask(map_yaml, features, restricted_buffer_m=RESTRICTED_MARGIN_M):
 
     def pixels(ring):
         # Image row 0 is the top (largest y) of the map.
-        return np.array([[round((x - origin[0]) / resolution - 0.5),
-                          round(height - (y - origin[1]) / resolution - 0.5)]
-                         for x, y, *_ in ring], dtype=np.int32)
+        return [(int(round((x - origin[0]) / resolution - 0.5)),
+                 int(round(height - (y - origin[1]) / resolution - 0.5)))
+                for x, y, *_ in ring]
 
     for feature in features:
         behavior, rings = validate_zone(feature)
         if COSTS[behavior] == 0:
             continue
-        zone = np.zeros_like(mask)
-        cv2.fillPoly(zone, [pixels(rings[0])], 255)
+        zone_img = Image.new('L', (width, height), 0)
+        draw = ImageDraw.Draw(zone_img)
+        draw.polygon(pixels(rings[0]), fill=255)
         for hole in rings[1:]:
-            cv2.fillPoly(zone, [pixels(hole)], 0)
+            draw.polygon(pixels(hole), fill=0)
+        zone = np.asarray(zone_img, dtype=np.uint8)
         if behavior == 'restricted' and buffer_cells:
-            size = 2 * buffer_cells + 1
-            margin = cv2.dilate(zone, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size)))
+            margin = _dilate_ellipse(zone, buffer_cells)
             ring = (margin > 0) & (zone == 0)
             mask[ring] = np.maximum(mask[ring], COSTS['avoid'])
         mask[zone > 0] = np.maximum(mask[zone > 0], COSTS[behavior])
@@ -268,14 +301,16 @@ def build_mask(map_yaml, features, restricted_buffer_m=RESTRICTED_MARGIN_M):
 
 def write_mask(output_yaml, mask, geometry):
     """Write a raw-mode Nav2 mask whose image values are the Zone costs."""
-    import cv2
+    import numpy as np
 
     output_yaml = Path(output_yaml)
     image = output_yaml.with_suffix('.pgm')
-    ok, encoded = cv2.imencode('.pgm', mask)
-    if not ok:
+    arr = np.ascontiguousarray(mask, dtype=np.uint8)
+    if arr.ndim != 2 or arr.shape[0] <= 0 or arr.shape[1] <= 0:
         raise OSError(f'cannot encode filter mask {image}')
-    _atomic_write(image, encoded.tobytes())
+    height, width = arr.shape
+    header = f'P5\n{width} {height}\n255\n'.encode('ascii')
+    _atomic_write(image, header + arr.tobytes())
     metadata = {'image': image.name, 'mode': 'raw', **geometry, 'negate': 0,
                 'occupied_thresh': 1.0, 'free_thresh': 0.0}
     _atomic_write(output_yaml, yaml.safe_dump(metadata, sort_keys=False).encode('utf-8'))

@@ -267,8 +267,8 @@ _BASIC_WEATHER_BLOCKED = re.compile(
 )
 _BASIC_TEMPERATURE_OR_PRECIP = re.compile(
     r'^(?:그럼|그러면|근데|그런데|혹시)?'
-    r'(?:(?:오늘|내일|지금|현재)(?:여기|거기|이곳|그곳)?|'
-    r'(?:여기|거기|이곳|그곳)(?:오늘|내일|지금|현재)?)?'
+    r'(?:(?:(?:오늘|내일)(?:은|도|의)?|(?:지금|현재)(?:은|는|도)?)(?:여기|거기|이곳|그곳)?|'
+    r'(?:여기|거기|이곳|그곳)(?:(?:오늘|내일)(?:은|도|의)?|(?:지금|현재)(?:은|는|도)?)?)?'
     r'(?:(?:최고|최저|낮|아침)?기온|온도|날씨)'
     r'(?:이|은|는|가|을|를)?'
     r'(?:몇도(?:야|예요|인가요|지|죠|래|래요)?|'
@@ -281,7 +281,7 @@ _BASIC_TEMPERATURE_OR_PRECIP = re.compile(
 def basic_forecast_day(utterance):
     """Recognize self-contained daily questions; other wording follows ordinary dialogue."""
     match = re.fullmatch(
-        r'(오늘|내일)의?날씨(?:예보)?(?:는|가|를)?'
+        r'(오늘|내일)(?:은|도|의)?날씨(?:예보)?(?:는|가|를)?'
         r'(?:알려(?:줘요?|주세요)|어때요?|어떤가요|어떻(?:니|나요))?[.!?]*',
         ''.join(utterance.split()),
     )

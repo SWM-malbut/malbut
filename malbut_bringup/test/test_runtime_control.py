@@ -875,3 +875,107 @@ def test_late_pose_restore_acceptance_cannot_start_a_second_rotation():
     assert node._settle_restore()
     assert not node._uncertain and node._map_initialized
     node._relocalize.send_goal_async.assert_called_once()
+
+
+def test_on_demand_module_wakes_before_processing_and_reaps_when_idle(tmp_path):
+    from malbut_bringup.on_demand_modules import OnDemandModuleManager
+
+    now = [100.0]
+    events = []
+    running = {'tracking': False}
+
+    def popen(argv, **kwargs):
+        proc = Mock(pid=60001)
+        proc._alive = True
+        proc.poll.side_effect = lambda: None if proc._alive else 0
+        proc.wait.return_value = 0
+        running['tracking'] = True
+        events.append(('spawn', argv[2]))
+        return proc
+
+    def killpg(pid, sig):
+        if not running['tracking']:
+            raise ProcessLookupError()
+        if sig != 0:
+            running['tracking'] = False
+            events.append(('stop', pid))
+
+    node = _runtime()
+    node._on_demand = OnDemandModuleManager(
+        {'tracking': {'launch_file': '/opt/launch/tracking.launch.py', 'arguments': {}}},
+        idle_timeout_s=30.0,
+        start_timeout_s=5.0,
+        log_directory=tmp_path / 'logs',
+        popen=popen,
+        killpg=killpg,
+        clock=lambda: now[0],
+        sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+    )
+    node._module_actions = {'tracking': Mock(**{'server_is_ready.return_value': True})}
+    for client in node._processing_clients.values():
+        client.service_is_ready.return_value = True
+    node._process_group.side_effect = lambda group, enabled, wait=True: events.append(
+        ('process', group, enabled))
+
+    # Idle sync skips stopped on-demand processing groups without error.
+    node._capabilities = {'navigate_to_pose'}
+    assert _prepare(node, 'navigate_to_pose').success
+    assert events == [('process', 'patrol_inputs', False)]
+
+    # follow_person spawns tracking BEFORE enabling person_perception.
+    events.clear()
+    node._capabilities = {'follow_person'}
+    assert _prepare(node, 'follow_person').success
+    assert events[0] == ('spawn', '/opt/launch/tracking.launch.py')
+    assert ('process', 'person_perception', True) in events
+
+    # Ending follow_person pauses processing and marks tracking idle; reap stops after 30s.
+    node._capabilities = set()
+    node._on_demand_changed()
+    now[0] += 10.0
+    node._reap_idle_modules()
+    assert node._on_demand.active_modules() == ['tracking']
+    now[0] += 25.0
+    node._reap_idle_modules()
+    assert node._on_demand.active_modules() == []
+    assert any(item[0] == 'stop' for item in events)
+
+
+def test_on_demand_autoslam_requirement_blocks_prepare_until_ready(tmp_path):
+    from malbut_bringup.on_demand_modules import OnDemandModuleManager
+
+    now = [10.0]
+
+    def popen(argv, **kwargs):
+        proc = Mock(pid=60002)
+        proc.poll.return_value = None
+        proc.wait.return_value = 0
+        return proc
+
+    node = _runtime()
+    node._on_demand = OnDemandModuleManager(
+        {'autoslam': {'launch_file': '/opt/launch/autoslam.launch.py', 'arguments': {}}},
+        idle_timeout_s=30.0,
+        start_timeout_s=0.2,
+        log_directory=tmp_path / 'logs',
+        popen=popen,
+        killpg=lambda pid, sig: (_ for _ in ()).throw(ProcessLookupError()),
+        clock=lambda: now[0],
+        sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+    )
+    node._module_actions = {'autoslam': Mock(**{'server_is_ready.return_value': False})}
+    node._capabilities = {'autoslam'}
+    reply = _prepare(node, 'autoslam')
+    assert not reply.success
+    assert 'timed out' in reply.message
+
+    # Once ready, prepare succeeds and active mapping protects autoslam from reaping.
+    node._module_actions['autoslam'].server_is_ready.return_value = True
+    node._synced_demand = None
+    assert _prepare(node, 'autoslam').success
+    node._mapping = True
+    node._capabilities = set()
+    node._on_demand.mark_needed(set())
+    now[0] += 120.0
+    node._reap_idle_modules()
+    assert node._on_demand.active_modules() == ['autoslam']

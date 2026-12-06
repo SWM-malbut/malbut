@@ -7,13 +7,16 @@ from launch.event_handlers import OnProcessExit, OnProcessIO
 from launch_ros.actions import Node
 
 
-def record_first(actions, root, topic_mode='light'):
+def record_first(actions, root, topic_mode='light', interval=None):
+    arguments = ['--root', root, '--parent-pid', str(os.getpid()),
+                 '--topic-mode', topic_mode]
+    if interval is not None:
+        arguments.extend(['--interval', str(interval)])
     recorder = Node(
         package='malbut_resource_monitor', executable='resource_recorder',
         name='resource_recorder', output='screen',
         parameters=[{'use_sim_time': False}],
-        arguments=['--root', root, '--parent-pid', str(os.getpid()),
-                   '--topic-mode', topic_mode],
+        arguments=arguments,
     )
     released = False
     output = ''

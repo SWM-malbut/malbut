@@ -1,5 +1,6 @@
 """Compose independent robot modules; no feature waits for another feature."""
 
+import json
 from pathlib import Path
 from uuid import uuid4
 
@@ -10,6 +11,7 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
 from malbut_bringup.launch_support import defaults, declarations, include, package_file
+from malbut_bringup.on_demand_modules import MODULE_ARGUMENTS, ON_DEMAND_MODULES
 from malbut_bringup.speech_audio import shared_xfm_source
 
 
@@ -25,6 +27,19 @@ def _setup(context):
                          ('relocalization', 'relocalization')):
         if value(option) == 'true':
             enabled.append(name)
+    deferred = {}
+    if value('on_demand_modules') == 'true':
+        for name in ON_DEMAND_MODULES:
+            if name in enabled:
+                enabled.remove(name)
+                deferred[name] = {
+                    'launch_file': package_file('malbut_bringup', f'launch/{name}.launch.py'),
+                    'arguments': {
+                        key: options[key]
+                        for key in MODULE_ARGUMENTS[name]
+                        if key in options
+                    },
+                }
     media = value('homecam') == 'true' or (
         value('homecam') == 'auto' and bool(context.environment.get('HOMECAM_BACKEND_URL', '')))
     if media:
@@ -57,6 +72,8 @@ def _setup(context):
         enabled.append('agent')
     for name in enabled:
         settings = dict(options)
+        if name == 'robot':
+            settings['on_demand_specs'] = json.dumps(deferred) if deferred else ''
         if name == 'robot' and value('patrol') != 'true':
             settings['scheduled_patrol_enabled'] = 'false'
         if name == 'robot' and value('relocalization') != 'true':
@@ -132,7 +149,9 @@ def _setup(context):
             }]))
     startup = actions
     if value('resource_monitor') == 'true':
-        return record_first(startup, value('resource_log_root'), value('resource_topic_mode'))
+        return record_first(
+            startup, value('resource_log_root'), value('resource_topic_mode'),
+            interval=value('resource_interval_s'))
     return startup
 
 
@@ -142,6 +161,7 @@ def generate_launch_description():
         DeclareLaunchArgument('resource_monitor', default_value='true', choices=['true', 'false']),
         DeclareLaunchArgument('resource_topic_mode', default_value='light',
                               choices=['light', 'full']),
+        DeclareLaunchArgument('resource_interval_s', default_value='5.0'),
         DeclareLaunchArgument('resource_log_root',
                               default_value=str(Path.home() / '.ros/malbut/resource_logs')),
         OpaqueFunction(function=_setup),

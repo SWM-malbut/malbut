@@ -497,6 +497,7 @@ class RosBridge:
         self.zone_toggles = {name: self.node.create_client(SetBool, name)
                              for name in self.zone_override.wanted()}
         self.localization = {}
+        self.runtime_state = {}
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self.node)
         self.robot_frame = self.node.declare_parameter('robot_frame', 'base_footprint').value
@@ -525,6 +526,9 @@ class RosBridge:
                 QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)),
             self.node.create_subscription(
                 String, '/malbut/localization/state', self._localization,
+                QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)),
+            self.node.create_subscription(
+                String, '/malbut/runtime/state', self._runtime_state,
                 QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)),
             self.node.create_subscription(
                 String, ZONES_STATE_TOPIC, self._zones,
@@ -597,9 +601,17 @@ class RosBridge:
         with self.data.lock:
             self.data.servers = {name: client.server_is_ready()
                                  for name, client in self.clients.items()}
-            # Person following runs only when its server is up (perception started).
+            runtime_state = getattr(self, 'runtime_state', {}) or {}
+            on_demand = (set(runtime_state.get('on_demand_modules') or ())
+                         if self.data.servers.get('manager') else set())
+            if 'autoslam' in on_demand:
+                self.data.servers['autoslam'] = True
+            # Person following runs when its server is up or configured on-demand.
             follow = self.cancel_clients.get('/follow_person')
-            self.data.servers['follow_person'] = bool(follow and follow.service_is_ready())
+            self.data.servers['follow_person'] = bool(
+                (follow and follow.service_is_ready()) or 'tracking' in on_demand)
+            self.data.servers['patrol'] = bool(
+                self.data.patrol is not None or 'patrol' in on_demand)
             self.data.map_active = bool(self.node.count_publishers(self.topics['map_topic']))
             self.data.robot_pose = self._robot_pose()
         self._finish_runtime_stop()
@@ -619,10 +631,12 @@ class RosBridge:
             # The manager that published these is gone with the owned Bringup;
             # retained topics would otherwise keep showing its last state.
             self.localization = {}
+            self.runtime_state = {}
             with self.data.lock:
                 self.data.system = None
                 self.data.tracking = None
                 self.data.zones = None
+                self.data.patrol = None
         status['localization'] = dict(self.localization)
         with self.data.lock:
             booting = (self.data.system or {}).get('system_state', 0) == 0
@@ -741,6 +755,14 @@ class RosBridge:
             return
         if isinstance(state, dict):
             self.localization = state
+
+    def _runtime_state(self, message):
+        try:
+            state = json.loads(message.data)
+        except ValueError:
+            return
+        if isinstance(state, dict):
+            self.runtime_state = state
 
     def _patrol(self, message):
         try:
