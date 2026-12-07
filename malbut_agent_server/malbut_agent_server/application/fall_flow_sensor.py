@@ -132,6 +132,44 @@ __all__ = [
 ]
 
 
+async def _observe_appearance_async(
+    sensor: 'FallFlowSensor',
+    at: float,
+    jpeg: bytes,
+    wanted: List[Tuple[str, Tuple[float, ...]]],
+) -> None:
+    try:
+        vectors = await asyncio.to_thread(sensor._appearance._encode_jpeg, jpeg, wanted)
+    except Exception:
+        sensor._appearance.failures += 1
+        return
+    if vectors is not None:
+        sensor._appearance._commit(at, wanted, vectors)
+        sensor._answer_comparisons()
+
+
+def _prune_caches(sensor: 'FallFlowSensor', now: float) -> None:
+    if not (sensor._photos or sensor._moments or sensor._sightings):
+        return
+    if (now - sensor._last_prune_at < 0.5
+            and len(sensor._photos) <= 256
+            and len(sensor._moments) <= 256
+            and len(sensor._sightings) <= 512):
+        return
+    sensor._last_prune_at = now
+    if sensor._photos or sensor._moments:
+        kept = sensor._kept_photos()
+        for store in (sensor._photos, sensor._moments):
+            for key, photo in tuple(store.items()):
+                if now - photo.at > PHOTO_KEEP_S and key not in kept:
+                    del store[key]
+            while len(store) > 256:
+                store.popitem(last=False)
+    while (sensor._sightings
+           and now - next(iter(sensor._sightings.values()))[0]['at'] > PHOTO_KEEP_S):
+        sensor._sightings.popitem(last=False)
+
+
 class FallFlowSensor:
     """One device boot; event-loop confined, with at most one Cloud task."""
 
@@ -335,7 +373,7 @@ class FallFlowSensor:
             shot = self._frames(frame.observed_at, 1.0, 1)
             if shot:
                 self._appearance_task = asyncio.ensure_future(
-                    self._observe_appearance_async(frame.observed_at, shot[-1].jpeg, wanted)
+                    _observe_appearance_async(self, frame.observed_at, shot[-1].jpeg, wanted)
                 )
             self._answer_comparisons()
             return
@@ -346,18 +384,6 @@ class FallFlowSensor:
         if shot:
             self._appearance.observe(frame.observed_at, shot[-1].jpeg, people)
         self._answer_comparisons()
-
-    async def _observe_appearance_async(
-        self, at: float, jpeg: bytes, wanted: List[Tuple[str, Tuple[float, ...]]],
-    ) -> None:
-        try:
-            vectors = await asyncio.to_thread(self._appearance._encode_jpeg, jpeg, wanted)
-        except Exception:
-            self._appearance.failures += 1
-            return
-        if vectors is not None:
-            self._appearance._commit(at, wanted, vectors)
-            self._answer_comparisons()
 
     def _appearance_ready(self, after: Any, mode: str) -> bool:
         return (
@@ -504,23 +530,7 @@ class FallFlowSensor:
                 incident.check_clip = None  # A round stuck for ten minutes: stop growing.
             else:
                 journal_ops.extend_check(self, incident, now, after=CHECK_CLIP_EVERY_S)
-        if (self._photos or self._moments or self._sightings) and (
-                now - self._last_prune_at >= 0.5
-                or len(self._photos) > 256
-                or len(self._moments) > 256
-                or len(self._sightings) > 512):
-            self._last_prune_at = now
-            if self._photos or self._moments:
-                kept = self._kept_photos()
-                for store in (self._photos, self._moments):
-                    for key, photo in tuple(store.items()):
-                        if now - photo.at > PHOTO_KEEP_S and key not in kept:
-                            del store[key]
-                    while len(store) > 256:
-                        store.popitem(last=False)
-            while (self._sightings
-                   and now - next(iter(self._sightings.values()))[0]['at'] > PHOTO_KEEP_S):
-                self._sightings.popitem(last=False)
+        _prune_caches(self, now)
 
     def flush_people(self) -> None:
         try:
