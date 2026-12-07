@@ -43,7 +43,8 @@ class _Track:
         if self._feature_matrix is None:
             self._feature_matrix = np.asarray(self.features, dtype=np.float32)
         if self._feature_matrix.ndim == 2 and self._feature_matrix.shape[1] == feature.shape[0]:
-            similarities = np.dot(self._feature_matrix, feature)
+            # Avoid OpenBLAS multi-thread spin overhead on small (<=30x512) ARM64 GEMVs.
+            similarities = np.einsum('ij,j->i', self._feature_matrix, feature)
             best = float(np.max(similarities))
             return 1.0 - max(-1.0, min(1.0, best))
         return min(_cosine_distance(stored, feature) for stored in self.features)
