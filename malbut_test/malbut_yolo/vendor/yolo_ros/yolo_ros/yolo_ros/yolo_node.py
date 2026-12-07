@@ -80,6 +80,8 @@ class YoloNode(LifecycleNode):
         self.declare_parameter("imgsz_width", 640)
         self.declare_parameter("half", False)
         self.declare_parameter("max_det", 300)
+        self.declare_parameter("classes", [-1])
+        self.declare_parameter("min_box_height_px", 0.0)
         self.declare_parameter("augment", False)
         self.declare_parameter("agnostic_nms", False)
         self.declare_parameter("retina_masks", False)
@@ -124,6 +126,13 @@ class YoloNode(LifecycleNode):
         )
         self.half = self.get_parameter("half").get_parameter_value().bool_value
         self.max_det = self.get_parameter("max_det").get_parameter_value().integer_value
+        raw_classes = list(
+            self.get_parameter("classes").get_parameter_value().integer_array_value
+        )
+        self.classes = [int(cls) for cls in raw_classes if int(cls) >= 0] or None
+        self.min_box_height_px = (
+            self.get_parameter("min_box_height_px").get_parameter_value().double_value
+        )
         self.augment = self.get_parameter("augment").get_parameter_value().bool_value
         self.agnostic_nms = (
             self.get_parameter("agnostic_nms").get_parameter_value().bool_value
@@ -293,14 +302,16 @@ class YoloNode(LifecycleNode):
         hypothesis_list = []
 
         if results.boxes:
-            box_data: Boxes
-            for box_data in results.boxes:
-                hypothesis = {
-                    "class_id": int(box_data.cls),
-                    "class_name": self.yolo.names[int(box_data.cls)],
-                    "score": float(box_data.conf),
-                }
-                hypothesis_list.append(hypothesis)
+            cls_list = results.boxes.cls.tolist()
+            conf_list = results.boxes.conf.tolist()
+            names = self.yolo.names
+            for cls_value, conf_value in zip(cls_list, conf_list):
+                class_id = int(cls_value)
+                hypothesis_list.append({
+                    "class_id": class_id,
+                    "class_name": names[class_id],
+                    "score": float(conf_value),
+                })
 
         elif results.obb:
             for i in range(results.obb.cls.shape[0]):
@@ -326,19 +337,12 @@ class YoloNode(LifecycleNode):
         boxes_list = []
 
         if results.boxes:
-            box_data: Boxes
-            for box_data in results.boxes:
-
+            for cx, cy, bw, bh in results.boxes.xywh.tolist():
                 msg = BoundingBox2D()
-
-                # Get boxes values
-                box = box_data.xywh[0]
-                msg.center.position.x = float(box[0])
-                msg.center.position.y = float(box[1])
-                msg.size.x = float(box[2])
-                msg.size.y = float(box[3])
-
-                # Append msg
+                msg.center.position.x = float(cx)
+                msg.center.position.y = float(cy)
+                msg.size.x = float(bw)
+                msg.size.y = float(bh)
                 boxes_list.append(msg)
 
         elif results.obb:
@@ -440,7 +444,7 @@ class YoloNode(LifecycleNode):
             cv_image = self.cv_bridge.imgmsg_to_cv2(
                 msg, desired_encoding=self.yolo_encoding
             )
-            results = self.yolo.predict(
+            predict_kwargs = dict(
                 source=cv_image,
                 verbose=False,
                 stream=False,
@@ -454,8 +458,16 @@ class YoloNode(LifecycleNode):
                 retina_masks=self.retina_masks,
                 device=self.device,
             )
+            classes = getattr(self, "classes", None)
+            if classes:
+                predict_kwargs["classes"] = classes
+            results = self.yolo.predict(**predict_kwargs)
             results: Results = results[0].cpu()
 
+            hypothesis = []
+            boxes = []
+            masks = []
+            keypoints = []
             if results.boxes or results.obb:
                 hypothesis = self.parse_hypothesis(results)
                 boxes = self.parse_boxes(results)
@@ -468,8 +480,15 @@ class YoloNode(LifecycleNode):
 
             # Create detection msgs
             detections_msg = DetectionArray()
+            min_box_height_px = float(getattr(self, "min_box_height_px", 0.0))
 
             for i in range(len(results)):
+                if (
+                    min_box_height_px > 0.0
+                    and boxes
+                    and boxes[i].size.y < min_box_height_px
+                ):
+                    continue
 
                 aux_msg = Detection()
 

@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <ctime>
 #include <cstring>
@@ -180,6 +181,8 @@ private:
     declare_parameter("minimum_cluster_density_points_per_m", 5.0);
     declare_parameter("maximum_cluster_points", 120);
     declare_parameter("maximum_cluster_extent_m", 0.80);
+    declare_parameter("maximum_range_m", 0.0);
+    declare_parameter("maximum_clusters", 0);
     declare_parameter("sensor_transform_queue_timeout_s", 0.30);
   }
 
@@ -199,6 +202,8 @@ private:
     maximum_cluster_points_ = get_parameter("maximum_cluster_points").as_int();
     maximum_cluster_extent_m_ =
       get_parameter("maximum_cluster_extent_m").as_double();
+    maximum_range_m_ = get_parameter("maximum_range_m").as_double();
+    maximum_clusters_ = get_parameter("maximum_clusters").as_int();
     transform_queue_timeout_s_ =
       get_parameter("sensor_transform_queue_timeout_s").as_double();
 
@@ -218,7 +223,8 @@ private:
     if (exclusion_radius_m_ < 0.0 || cluster_gap_m_ <= 0.0 ||
       minimum_cluster_points_ <= 0 || minimum_density_ <= 0.0 ||
       maximum_cluster_points_ < minimum_cluster_points_ ||
-      maximum_cluster_extent_m_ <= 0.0 || transform_queue_timeout_s_ <= 0.0)
+      maximum_cluster_extent_m_ <= 0.0 || maximum_range_m_ < 0.0 ||
+      maximum_clusters_ < 0 || transform_queue_timeout_s_ <= 0.0)
     {
       throw std::invalid_argument("invalid foreground clustering parameters");
     }
@@ -348,9 +354,10 @@ private:
     }
 
     sensor_msgs::msg::PointCloud2 cloud;
+    const double range_cutoff = maximum_range_m_ > 0.0 ? maximum_range_m_ : -1.0;
     try {
       projector_.transformLaserScanToPointCloud(
-        global_frame_, *scan, cloud, *tf_buffer_, -1.0,
+        global_frame_, *scan, cloud, *tf_buffer_, range_cutoff,
         laser_geometry::channel_option::Index);
     } catch (const tf2::TransformException & error) {
       const rclcpp::Time stamp(scan->header.stamp, get_clock()->get_clock_type());
@@ -426,8 +433,40 @@ private:
     malbut_interfaces::msg::LidarClusterArray output;
     output.header = scan->header;
     output.header.frame_id = global_frame_;
+    std::vector<std::pair<double, malbut_interfaces::msg::LidarCluster>> ranked;
+    ranked.reserve(groups.size());
     for (const auto & group : groups) {
-      append_cluster(group, output);
+      auto cluster = build_cluster(group);
+      if (!cluster.has_value()) {
+        continue;
+      }
+      double min_range = std::numeric_limits<double>::infinity();
+      for (const auto & point : group.points) {
+        if (point.scan_index < scan->ranges.size()) {
+          const float r = scan->ranges[point.scan_index];
+          if (std::isfinite(r) && r > 0.0f) {
+            min_range = std::min(min_range, static_cast<double>(r));
+          }
+        }
+      }
+      ranked.emplace_back(min_range, std::move(*cluster));
+    }
+    if (maximum_clusters_ > 0 &&
+      static_cast<std::int64_t>(ranked.size()) > maximum_clusters_)
+    {
+      const auto keep = static_cast<std::size_t>(maximum_clusters_);
+      std::partial_sort(
+        ranked.begin(),
+        ranked.begin() + static_cast<std::ptrdiff_t>(keep),
+        ranked.end(),
+        [](const auto & left, const auto & right) {
+          return left.first < right.first;
+        });
+      ranked.resize(keep);
+    }
+    output.clusters.reserve(ranked.size());
+    for (auto & entry : ranked) {
+      output.clusters.push_back(std::move(entry.second));
     }
     clusters_publisher_->publish(output);
     const auto publish_steady_time_ns = monotonic_time_ns();
@@ -440,13 +479,12 @@ private:
     processing_trace_publisher_->publish(trace);
   }
 
-  void append_cluster(
-    const PointGroup & group,
-    malbut_interfaces::msg::LidarClusterArray & output) const
+  std::optional<malbut_interfaces::msg::LidarCluster> build_cluster(
+    const PointGroup & group) const
   {
     const auto count = static_cast<std::int64_t>(group.points.size());
     if (count < minimum_cluster_points_ || count > maximum_cluster_points_) {
-      return;
+      return std::nullopt;
     }
     float minimum_x = group.points.front().x;
     float maximum_x = minimum_x;
@@ -465,7 +503,7 @@ private:
     const double extent = std::hypot(maximum_x - minimum_x, maximum_y - minimum_y);
     const double density = static_cast<double>(count) / std::max(extent, 0.05);
     if (extent > maximum_cluster_extent_m_ || density < minimum_density_) {
-      return;
+      return std::nullopt;
     }
     malbut_interfaces::msg::LidarCluster cluster;
     cluster.position.x = sum_x / static_cast<double>(count);
@@ -473,7 +511,7 @@ private:
     cluster.position.z = 0.0;
     cluster.point_count = static_cast<std::uint32_t>(count);
     cluster.extent_m = static_cast<float>(extent);
-    output.clusters.push_back(cluster);
+    return cluster;
   }
 
   std::string scan_topic_;
@@ -488,6 +526,8 @@ private:
   double minimum_density_{5.0};
   std::int64_t maximum_cluster_points_{120};
   double maximum_cluster_extent_m_{0.80};
+  double maximum_range_m_{0.0};
+  std::int64_t maximum_clusters_{0};
   double transform_queue_timeout_s_{0.30};
 
   bool map_ready_{false};

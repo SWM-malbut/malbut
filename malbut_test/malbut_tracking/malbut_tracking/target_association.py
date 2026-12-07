@@ -52,19 +52,30 @@ def fuse_camera_bearing_with_lidar_range(
 def select_target_candidate(
     candidates: list[TargetCandidate],
     predicted_position: Point2D | None,
+    *,
+    robot_position: Point2D | None = None,
+    preferred_track_id: str | None = None,
+    track_bonus_m: float = 0.35,
 ) -> TargetCandidate | None:
     """Choose the visible camera person by map-frame continuity."""
     if not candidates:
         return None
     if predicted_position is None:
+        if robot_position is not None:
+            return min(
+                candidates,
+                key=lambda candidate: (
+                    distance(candidate.position, robot_position),
+                    -candidate.confidence,
+                    candidate.source_index,
+                ),
+            )
         return max(candidates, key=lambda candidate: candidate.confidence)
 
-    nearest = min(
-        candidates,
-        key=lambda candidate: (
-            distance(candidate.position, predicted_position),
-            -candidate.confidence,
-            candidate.source_index,
-        ),
-    )
-    return nearest
+    def _score(candidate: TargetCandidate) -> tuple[float, float, int]:
+        gap = distance(candidate.position, predicted_position)
+        if preferred_track_id and candidate.observed_track_id == preferred_track_id:
+            gap = max(0.0, gap - track_bonus_m)
+        return (gap, -candidate.confidence, candidate.source_index)
+
+    return min(candidates, key=_score)

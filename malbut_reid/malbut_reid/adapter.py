@@ -11,7 +11,7 @@ from vision_msgs.msg import (
 from .models import BoundingBox, ImageDetection
 
 
-def person_detections(message) -> List[ImageDetection]:
+def person_detections(message, *, max_detections: int = 0) -> List[ImageDetection]:
     """Extract COCO people without using the detector's ephemeral track IDs."""
     output = []
     for detection in message.detections:
@@ -28,6 +28,14 @@ def person_detections(message) -> List[ImageDetection]:
             score=float(detection.score),
             class_id='person',
         ))
+    if max_detections > 0 and len(output) > max_detections:
+        output.sort(
+            key=lambda item: (
+                -(item.bbox.width * item.bbox.height),
+                -item.score,
+            )
+        )
+        output = output[:max_detections]
     return output
 
 

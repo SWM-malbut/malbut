@@ -138,3 +138,20 @@ def test_tracker_requests_appearance_only_when_geometry_is_insufficient():
     tracker.update([first], [feature])
     assert not tracker.needs_appearance_features([_detection(12.0, 0.9)])
     assert tracker.needs_appearance_features([_detection(300.0, 0.9)])
+    assert tracker.unmatched_high_indices(
+        [_detection(12.0, 0.9), _detection(300.0, 0.9)]
+    ) == [1]
+
+
+def test_retired_gallery_cap_bounds_crowd_memory():
+    tracker = ByteTrackTracker(
+        max_missed_frames=0,
+        min_confirmed_hits=1,
+        reid_max_retired_tracks=2,
+    )
+    for idx in range(5):
+        feat = np.zeros(5, dtype=np.float32)
+        feat[idx] = 1.0
+        tracker.update([_detection(10.0 + idx * 80.0, 0.9)], [feat])
+        tracker.update([])
+    assert len(tracker._retired) == 2

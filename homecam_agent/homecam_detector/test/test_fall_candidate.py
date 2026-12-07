@@ -287,6 +287,26 @@ def test_unassigned_pose_is_reported_but_not_attached_to_another_person():
     assert not output["candidates"]
 
 
+def test_unrelated_unassigned_background_does_not_poison_foreground_association():
+    detector = FallCandidateDetector()
+    fg = body("upright", score=0.9, offset=(-150, 0))
+    far = body("upright", score=0.8, offset=(260, 0))
+    near_overlap = body("upright", score=0.7, offset=(-140, 0))
+    clean = detector.update(
+        PoseTrackingResult((tracked(fg, "fg"),), (UnassignedPose(far, "track_capacity"),), ()),
+        capture_time=0.0, image_size=(640, 400), robot_motion="stationary",
+    )
+    assert clean["tracks"][0]["associationUsable"] is True
+    ambiguous = detector.update(
+        PoseTrackingResult(
+            (tracked(fg, "fg"),),
+            (UnassignedPose(near_overlap, "association_ambiguous"),), (),
+        ),
+        capture_time=0.2, image_size=(640, 400), robot_motion="stationary",
+    )
+    assert ambiguous["tracks"][0]["associationUsable"] is False
+
+
 @pytest.mark.parametrize("kwargs", [
     {"temporal_window_sec": 0}, {"temporal_window_sec": float("nan")},
     {"keypoint_threshold": 2}, {"minimum_body_points": 13},

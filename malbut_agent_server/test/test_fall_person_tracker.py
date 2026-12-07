@@ -623,3 +623,12 @@ def test_unplaced_waiting_track_recovers_if_depth_arrives_before_settle_hits(rob
     assert 'test:P2' not in robot.tracker.people
     assert robot.tracker.people['test:P1'].posture == 'suspected'
     assert not robot.tracker.uncertain('test:P1')
+
+
+def test_dense_crowd_chain_does_not_collapse_into_one_mega_group(robot):
+    from malbut_agent_server.fall_rules.person_tracker import MAX_GROUP_SIZE
+
+    crowd = tuple(seen(f'p-{i}', (i * 0.4, 0.0)) for i in range(12))
+    robot.frames(1.0, *crowd)
+    assert robot.tracker.groups
+    assert all(len(group.members) <= MAX_GROUP_SIZE for group in robot.tracker.groups)

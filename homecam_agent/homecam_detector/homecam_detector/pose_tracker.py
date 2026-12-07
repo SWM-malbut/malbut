@@ -10,7 +10,7 @@ import math
 from typing import Deque, Dict, Optional, Sequence, Tuple
 from uuid import uuid4
 
-from .pose import PersonPose, box_iou
+from .pose import PersonPose, box_iou, pose_prominence
 
 
 @dataclass(frozen=True)
@@ -169,6 +169,7 @@ class PersonPoseTracker:
             self._observe(track, candidates[j], now)
             observed.add(track.track_id)
         unassigned = []
+        new_candidates = []
         for j, pose in enumerate(candidates):
             if j in matched_poses:
                 continue
@@ -177,7 +178,15 @@ class PersonPoseTracker:
                 unassigned.append(UnassignedPose(pose, "association_ambiguous"))
                 ambiguous.update(old_tracks[i].track_id for i in possible
                                  if i not in matched_tracks)
-            elif len(self._tracks) >= self.max_people:
+            else:
+                new_candidates.append(pose)
+        if len(self._tracks) + len(new_candidates) > self.max_people:
+            # Prefer foreground subjects when crowded scenes exceed track capacity.
+            new_candidates.sort(key=lambda p: (
+                -pose_prominence(p), -p.box_confidence, p.box,
+            ))
+        for pose in new_candidates:
+            if len(self._tracks) >= self.max_people:
                 unassigned.append(UnassignedPose(pose, "track_capacity"))
             else:
                 key = f"{self._prefix}-{self._next_id}"

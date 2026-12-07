@@ -93,6 +93,7 @@ SHORT_GONE_S = 5.0      # unseen longer than this: "unseen", matched only by rea
 REAPPEAR_M = 1.0        # an unseen person seen again within 1 m is the same person
 FORGET_S = 1800.0       # unseen for 30 minutes: forgotten (the same as the fall rules)
 MAX_PEOPLE = 64
+MAX_GROUP_SIZE = 6      # prevent dense crowds from chaining into one mega-group
 MERGE_M = 0.5           # two people this close: who is who becomes uncertain
 MERGE_IOU = 0.5         # the same without map places
 STAY_S, STAY_M = 10.0, 0.3   # stayed put before the encounter: within STAY_M for STAY_S
@@ -369,6 +370,9 @@ class PersonTracker:
             ((math.dist(obs.point, p.point), i, p) for i, obs in enumerate(rest) if obs.point
              for p in recent if p.point and math.dist(obs.point, p.point) <= self._reach(p, t)),
             key=lambda x: (x[0], x[1]))
+        by_obs: Dict[int, List[Tuple[float, Person]]] = {}
+        for distance, i, person in pairs:
+            by_obs.setdefault(i, []).append((distance, person))
         placed, later = set(), set()
         for distance, i, person in pairs:
             if i in placed or i in later or person.person_id in used:
@@ -388,7 +392,7 @@ class PersonTracker:
                 used.add(fresh.person_id)
                 result.append((obs, fresh))
                 continue
-            rivals = [p for d, j, p in pairs if j == i and p is not person
+            rivals = [p for d, p in by_obs[i] if p is not person
                       and p.person_id not in used and d - distance < AMBIGUOUS_M
                       and self._settled(p)]
             used.add(person.person_id)
@@ -688,6 +692,8 @@ class PersonTracker:
         joined = [g for g in self.groups if g.members & members]
         anchors, refs = {}, {}
         for g in joined:
+            if len(members | g.members) > MAX_GROUP_SIZE:
+                continue
             members |= g.members
             anchors.update(g.anchors)
             refs.update(g.refs)

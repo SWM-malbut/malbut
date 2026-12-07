@@ -109,6 +109,18 @@ def test_capacity_does_not_silently_discard_untracked_candidate():
     assert result.unassigned[0].reason == "track_capacity"
 
 
+def test_capacity_overflow_prefers_foreground_subject_over_distant_passerby():
+    tracker = PersonPoseTracker(max_people=1)
+    distant = pose((0.02, 0.10, 0.08, 0.26), 0.95)
+    foreground = pose((0.25, 0.20, 0.70, 0.85), 0.30)
+    result = tracker.update([distant, foreground], 0)
+    assert len(result.tracks) == 1
+    assert result.tracks[0].pose == foreground
+    assert len(result.unassigned) == 1
+    assert result.unassigned[0].pose == distant
+    assert result.unassigned[0].reason == "track_capacity"
+
+
 def test_history_is_bounded_and_backward_time_does_not_mutate_it():
     tracker = PersonPoseTracker()
     for i in range(40):

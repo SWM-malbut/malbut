@@ -132,6 +132,44 @@ __all__ = [
 ]
 
 
+async def _observe_appearance_async(
+    sensor: 'FallFlowSensor',
+    at: float,
+    jpeg: bytes,
+    wanted: List[Tuple[str, Tuple[float, ...]]],
+) -> None:
+    try:
+        vectors = await asyncio.to_thread(sensor._appearance._encode_jpeg, jpeg, wanted)
+    except Exception:
+        sensor._appearance.failures += 1
+        return
+    if vectors is not None:
+        sensor._appearance._commit(at, wanted, vectors)
+        sensor._answer_comparisons()
+
+
+def _prune_caches(sensor: 'FallFlowSensor', now: float) -> None:
+    if not (sensor._photos or sensor._moments or sensor._sightings):
+        return
+    if (now - sensor._last_prune_at < 0.5
+            and len(sensor._photos) <= 256
+            and len(sensor._moments) <= 256
+            and len(sensor._sightings) <= 512):
+        return
+    sensor._last_prune_at = now
+    if sensor._photos or sensor._moments:
+        kept = sensor._kept_photos()
+        for store in (sensor._photos, sensor._moments):
+            for key, photo in tuple(store.items()):
+                if now - photo.at > PHOTO_KEEP_S and key not in kept:
+                    del store[key]
+            while len(store) > 256:
+                store.popitem(last=False)
+    while (sensor._sightings
+           and now - next(iter(sensor._sightings.values()))[0]['at'] > PHOTO_KEEP_S):
+        sensor._sightings.popitem(last=False)
+
+
 class FallFlowSensor:
     """One device boot; event-loop confined, with at most one Cloud task."""
 
@@ -151,6 +189,7 @@ class FallFlowSensor:
         place_locator: Any = None,
         flow_log: Any = None,
         appearance: Any = None,
+        async_appearance: bool = False,
     ) -> None:
         identifier(device_id)
         identifier(boot_id)
@@ -168,6 +207,9 @@ class FallFlowSensor:
         self._place = place_locator
         self._flow_log = flow_log
         self._appearance = appearance or FallAppearance()
+        self._async_appearance = bool(async_appearance)
+        self._appearance_task: Optional[asyncio.Task[Any]] = None
+        self._last_prune_at = -math.inf
         self._comparisons: 'OrderedDict[str, Tuple[Any, ...]]' = OrderedDict()
         self._subjects = FallSubjectEvidence(
             retention_s=buffer.retention_s, max_frames=buffer.max_frames,
@@ -315,7 +357,26 @@ class FallFlowSensor:
 
     def _describe(self, frame: SubjectFrame) -> None:
         """What each person in view looks like, every few seconds (ReID, decision 10)."""
+        if getattr(self._appearance, 'enabled', True) is False:
+            self._answer_comparisons()
+            return
         people = [(p.subject_key, p.box) for p in frame.subjects if p.box is not None]
+        if self._async_appearance and hasattr(self._appearance, '_select_due'):
+            if self._appearance_task is not None and not self._appearance_task.done():
+                self._appearance.see(frame.observed_at, [track for track, _ in people])
+                self._answer_comparisons()
+                return
+            wanted = self._appearance._select_due(frame.observed_at, people)
+            if not wanted:
+                self._answer_comparisons()
+                return
+            shot = self._frames(frame.observed_at, 1.0, 1)
+            if shot:
+                self._appearance_task = asyncio.ensure_future(
+                    _observe_appearance_async(self, frame.observed_at, shot[-1].jpeg, wanted)
+                )
+            self._answer_comparisons()
+            return
         self._appearance.see(frame.observed_at, [track for track, _ in people])
         if not any(self._appearance.due(track, frame.observed_at) for track, _ in people):
             return
@@ -337,16 +398,20 @@ class FallFlowSensor:
         )
 
     def _answer_comparisons(self) -> None:
+        if not self._comparisons:
+            return
         now = self._now()
+        reid_on = getattr(self._appearance, 'enabled', True) is not False
         for request_id, (before, after, mode, asked) in list(self._comparisons.items()):
             waiting = (
-                not self._appearance_ready(after, mode)
+                reid_on
+                and not self._appearance_ready(after, mode)
                 and (mode == 'reappear' or self._appearance.in_view(after[0], now))
             )
             if waiting and now - asked < COMPARE_WAIT_S:
                 continue  # Its second look comes a second after it showed up.
             del self._comparisons[request_id]
-            similarity = self._appearance_compare(before, after, mode)
+            similarity = self._appearance_compare(before, after, mode) if reid_on else None
             self._messages.append(dict(
                 kind='fall_appearance',
                 request_id=request_id,
@@ -465,16 +530,7 @@ class FallFlowSensor:
                 incident.check_clip = None  # A round stuck for ten minutes: stop growing.
             else:
                 journal_ops.extend_check(self, incident, now, after=CHECK_CLIP_EVERY_S)
-        for store in (self._photos, self._moments):
-            kept = self._kept_photos()
-            for key, photo in tuple(store.items()):
-                if now - photo.at > PHOTO_KEEP_S and key not in kept:
-                    del store[key]
-            while len(store) > 256:
-                store.popitem(last=False)
-        while (self._sightings
-               and now - next(iter(self._sightings.values()))[0]['at'] > PHOTO_KEEP_S):
-            self._sightings.popitem(last=False)
+        _prune_caches(self, now)
 
     def flush_people(self) -> None:
         try:
@@ -495,6 +551,11 @@ class FallFlowSensor:
         )
         if self._task is not None:
             self._task.cancel()
+        if self._appearance_task is not None and not self._appearance_task.done():
+            self._appearance_task.cancel()
+            await asyncio.gather(self._appearance_task, return_exceptions=True)
+        if self._flow_log is not None and hasattr(self._flow_log, 'close'):
+            self._flow_log.close()
 
     # ------------------------------------------------------------ sightings & middle frames
 
@@ -548,7 +609,14 @@ class FallFlowSensor:
             return ()
 
     def _collect_middle(self, now: float) -> None:
-        if self._place is None:
+        if self._place is None or not self._incidents:
+            return
+        if not any(
+            i.open and i.first.get('point') is not None
+            and now - i.opened_at <= MIDDLE_LIMIT_S
+            and now - i.middle_at >= MIDDLE_EVERY_S
+            for i in self._incidents.values()
+        ):
             return
         frames = self._frames(now, 1.0, 1)
         if not frames:

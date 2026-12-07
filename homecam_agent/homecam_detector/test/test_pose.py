@@ -276,6 +276,28 @@ def test_estimate_all_handles_empty_output_without_marking_failure():
     assert estimator.estimate_all(np.zeros((16, 16, 3), np.uint8)) == ()
 
 
+def test_crowd_size_filter_and_detection_cap_keep_foreground_lying_person():
+    # Horizontal lying person (wide, short) must survive min_box_size=0.14 and max_detections=2.
+    lying = _pose_row(0.25)
+    lying[:4] = [100.0, 260.0, 320.0, 340.0]  # w=0.344, h=0.125 -> max=0.344
+    close_standing = _pose_row(0.85)
+    close_standing[:4] = [360.0, 60.0, 540.0, 520.0]  # w=0.281, h=0.719
+    distant_a = _pose_row(0.95)
+    distant_a[:4] = [10.0, 100.0, 60.0, 200.0]  # w=0.078, h=0.156
+    tiny_far = _pose_row(0.99)
+    tiny_far[:4] = [560.0, 100.0, 600.0, 170.0]  # w=0.063, h=0.109 (< 0.14)
+    estimator = _estimator_with_output(
+        np.array([[tiny_far, distant_a, lying, close_standing]], dtype=np.float32)
+    )
+    estimator._min_box_size = 0.14
+    estimator._max_detections = 2
+    poses = estimator.estimate_all(
+        np.zeros((400, 640, 3), dtype=np.uint8), confidence_threshold=0.20,
+    )
+    assert len(poses) == 2
+    assert [p.box_confidence for p in poses] == pytest.approx([0.85, 0.25])
+
+
 class _FakeEngine:
     num_io_tensors = 2
 

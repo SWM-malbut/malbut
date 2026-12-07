@@ -7,10 +7,11 @@ place unknown, and callers then fall back to image positions. Bounds are
 development values, not measured accuracy.
 """
 
+from bisect import bisect_left
 from collections import OrderedDict
 from dataclasses import dataclass
 import math
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 import numpy as np
 
@@ -150,6 +151,7 @@ class FallPlaceLocator:
     def __init__(self, *, retention_s=60.0, max_frames=400):
         self.retention_s, self.max_frames = retention_s, max_frames
         self._frames = OrderedDict()
+        self._stamps: List[float] = []
 
     def add(self, captured_at, geometry: FrameGeometry):
         if not isinstance(geometry, FrameGeometry):
@@ -157,12 +159,32 @@ class FallPlaceLocator:
         if self._frames and captured_at <= next(reversed(self._frames)):
             return
         self._frames[captured_at] = geometry
+        self._stamps.append(captured_at)
         while (len(self._frames) > self.max_frames
                or next(iter(self._frames)) < captured_at - self.retention_s):
             self._frames.popitem(last=False)
+            self._stamps.pop(0)
 
     def clear(self):
         self._frames.clear()
+        self._stamps.clear()
+
+    def _nearest_stamp(self, observed_at, tolerance_s):
+        if not self._frames:
+            return None
+        if len(self._stamps) != len(self._frames):
+            stamp = min(self._frames, key=lambda t: abs(t - observed_at))
+            return stamp if abs(stamp - observed_at) <= tolerance_s else None
+        index = bisect_left(self._stamps, observed_at)
+        best = None
+        best_delta = math.inf
+        for pos in (index - 1, index):
+            if 0 <= pos < len(self._stamps):
+                candidate = self._stamps[pos]
+                delta = abs(candidate - observed_at)
+                if delta < best_delta:
+                    best, best_delta = candidate, delta
+        return best if best is not None and best_delta <= tolerance_s else None
 
     def locate(self, captured_at, box):
         geometry = self._frames.get(captured_at)
@@ -175,10 +197,8 @@ class FallPlaceLocator:
 
     def locate_body_near(self, observed_at, points, *, tolerance_s=0.25):
         """A Pose person's map place from their torso keypoints (body_point)."""
-        if not self._frames:
-            return None
-        stamp = min(self._frames, key=lambda t: abs(t - observed_at))
-        if abs(stamp - observed_at) > tolerance_s:
+        stamp = self._nearest_stamp(observed_at, tolerance_s)
+        if stamp is None:
             return None
         return body_point(self._frames[stamp], points)
 
@@ -187,10 +207,8 @@ class FallPlaceLocator:
         return map_point3d(geometry, box) if geometry is not None else None
 
     def locate3d_near(self, observed_at, box, *, tolerance_s=0.25):
-        if not self._frames:
-            return None
-        stamp = min(self._frames, key=lambda t: abs(t - observed_at))
-        if abs(stamp - observed_at) > tolerance_s:
+        stamp = self._nearest_stamp(observed_at, tolerance_s)
+        if stamp is None:
             return None
         return map_point3d(self._frames[stamp], box)
 
@@ -200,10 +218,8 @@ class FallPlaceLocator:
         Where the robot saw something from, and whether a spot is in view while it
         drives; the optical axis (z) projected on the floor.
         """
-        if not self._frames:
-            return None
-        stamp = min(self._frames, key=lambda t: abs(t - observed_at))
-        if abs(stamp - observed_at) > tolerance_s:
+        stamp = self._nearest_stamp(observed_at, tolerance_s)
+        if stamp is None:
             return None
         geometry = self._frames[stamp]
         x, y, _ = _rotate(geometry.rotation, (0.0, 0.0, 1.0))

@@ -191,3 +191,28 @@ def test_check_mode_compares_earliest_and_latest_pairs_beyond_60_seconds():
     solo.observe(100.0, b'jpeg', [('only', BOX)])
     solo.observe(101.0, b'jpeg', [('only', BOX)])
     assert solo.compare(('only', 100.0), ('only', 101.0), mode='check') is None
+
+
+def test_disabled_appearance_skips_loader_and_crowd_observe_caps_tracks():
+    loaded = []
+    disabled = FallAppearance(loader=lambda path: loaded.append(path), enabled=False)
+    disabled.see(99.5, ['a'])
+    disabled.observe(100.0, b'jpeg', [('a', BOX)])
+    assert not disabled.available and loaded == []
+    assert disabled.compare(('a', 100.0), ('a', 101.0)) is None
+
+    encode, calls = looks([1.0, 0.0])
+    capped = FallAppearance(
+        encode=encode, decode=lambda _jpeg: Image(),
+        max_tracks_per_observe=2, min_box_area=0.02,
+    )
+    people = [
+        ('tiny', (0.0, 0.0, 0.05, 0.05)),       # area 0.0025 < 0.02 -> skipped
+        ('small', (0.0, 0.0, 0.2, 0.2)),        # area 0.04
+        ('medium', (0.0, 0.0, 0.3, 0.3)),       # area 0.09
+        ('large', (0.0, 0.0, 0.5, 0.5)),        # area 0.25
+    ]
+    capped.see(99.5, [t for t, _ in people])
+    capped.observe(100.0, b'jpeg', people)
+    assert len(calls) == 1 and len(calls[0]) == 2
+    assert set(capped._tracks) == {'large', 'medium'}

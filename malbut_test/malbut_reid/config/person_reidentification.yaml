@@ -9,19 +9,22 @@
     # This is a memory bound, not a processing-rate limit (10 VGA BGR frames
     # occupy approximately 8.8 MiB). Results whose RGB was evicted are skipped.
     sync_queue_size: 10
-    opencv_num_threads: 4
+    opencv_num_threads: 2
+    max_detections: 12
 
-    # Existing encoder and identity-association policy, unchanged.
+    # Bounded Re-ID and crowd-hardened tracker policy.
     reid_backend: auto
     reid_model_path: ''
     inference_backend: auto
     dnn_target: auto
     reid_cosine_threshold: 0.35
-    reid_max_inactive_frames: 0
+    reid_max_inactive_frames: 300
+    reid_max_retired_tracks: 30
+    reid_max_crops_per_frame: 6
     reid_feature_budget: 30
     reid_refresh_interval_frames: 3
-    reid_minimum_crop_width: 16
-    reid_minimum_crop_height: 32
+    reid_minimum_crop_width: 48
+    reid_minimum_crop_height: 96
     tracker_high_threshold: 0.45
     tracker_low_threshold: 0.15
     tracker_iou_threshold: 0.30

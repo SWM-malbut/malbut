@@ -35,7 +35,12 @@ class TimedYoloNode(YoloNode):
         self._idle_timer = self.create_timer(1.0, self._expire_model)
         self._idle_timer.cancel()
         self.create_service(SetBool, '~/set_processing', self._set_processing)
-        self.declare_parameter('opencv_num_threads', 4)
+        self.declare_parameter('opencv_num_threads', 2)
+        max_fps = float(self.declare_parameter('max_fps', 0.0).value)
+        if not math.isfinite(max_fps) or max_fps < 0.0:
+            raise ValueError('max_fps must be finite and nonnegative')
+        self._min_interval_ns = int(1_000_000_000 / max_fps) if max_fps > 0.0 else 0
+        self._last_infer_ns = None
         self.declare_parameter(
             'processing_trace_topic', '/perception/yolo_processing_trace'
         )
@@ -176,6 +181,12 @@ class TimedYoloNode(YoloNode):
         if not self._processing_enabled or not self.enable:
             return
         received_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+        min_interval_ns = getattr(self, '_min_interval_ns', 0)
+        last_infer_ns = getattr(self, '_last_infer_ns', None)
+        if (min_interval_ns > 0 and last_infer_ns is not None
+                and received_ns - last_infer_ns < min_interval_ns):
+            return
+        self._last_infer_ns = received_ns
         super().image_cb(message)
         self._timing_sequence += 1
         trace = SensorProcessingTrace()

@@ -29,6 +29,9 @@ class _Track:
     velocity_y: float = 0.0
     features: List[np.ndarray] = field(default_factory=list)
     retired_frame: Optional[int] = None
+    _feature_matrix: Optional[np.ndarray] = field(
+        default=None, init=False, repr=False,
+    )
 
     def predicted_box(self) -> BoundingBox:
         return self.bbox.translated(self.velocity_x, self.velocity_y)
@@ -37,6 +40,12 @@ class _Track:
         """Compare a descriptor to the nearest item in this track's gallery."""
         if feature is None or not self.features:
             return None
+        if self._feature_matrix is None:
+            self._feature_matrix = np.asarray(self.features, dtype=np.float32)
+        if self._feature_matrix.ndim == 2 and self._feature_matrix.shape[1] == feature.shape[0]:
+            similarities = np.dot(self._feature_matrix, feature)
+            best = float(np.max(similarities))
+            return 1.0 - max(-1.0, min(1.0, best))
         return min(_cosine_distance(stored, feature) for stored in self.features)
 
     def _append_feature(
@@ -49,6 +58,7 @@ class _Track:
         self.features.append(feature)
         if len(self.features) > feature_budget:
             self.features = self.features[-feature_budget:]
+        self._feature_matrix = None
 
     def observe(
         self,
@@ -195,6 +205,7 @@ class ByteTrackTracker(PersonTracker):
         reid_threshold: float = 0.25,
         reid_max_inactive_frames: int = 0,
         feature_budget: int = 30,
+        reid_max_retired_tracks: int = 0,
     ) -> None:
         """Configure association and the bounded appearance gallery."""
         if not 0.0 <= low_threshold <= high_threshold <= 1.0:
@@ -213,7 +224,7 @@ class ByteTrackTracker(PersonTracker):
                 raise ValueError(f'{name} must be in [0, 2]')
         if not 0.0 <= appearance_weight <= 1.0:
             raise ValueError('appearance_weight must be in [0, 1]')
-        if reid_max_inactive_frames < 0 or feature_budget < 1:
+        if reid_max_inactive_frames < 0 or feature_budget < 1 or reid_max_retired_tracks < 0:
             raise ValueError('Re-ID gallery limits are invalid')
         self._high_threshold = high_threshold
         self._low_threshold = low_threshold
@@ -224,6 +235,7 @@ class ByteTrackTracker(PersonTracker):
         self._appearance_weight = appearance_weight
         self._reid_threshold = reid_threshold
         self._reid_max_inactive_frames = reid_max_inactive_frames
+        self._reid_max_retired_tracks = reid_max_retired_tracks
         self._feature_budget = feature_budget
         self._tracks: List[_Track] = []
         self._retired: List[_Track] = []
@@ -249,33 +261,32 @@ class ByteTrackTracker(PersonTracker):
         return prepared
 
     def _prune_retired(self) -> None:
-        if self._reid_max_inactive_frames == 0:
-            # Zero means process-lifetime identity memory. A restarted node
-            # still starts from a clean gallery, but a temporarily absent
-            # person never loses their ID merely because time elapsed.
-            return
-        self._retired = [
-            track
-            for track in self._retired
-            if track.retired_frame is not None
-            and self._frame_index - track.retired_frame
-            <= self._reid_max_inactive_frames
-        ]
+        if self._reid_max_inactive_frames > 0:
+            self._retired = [
+                track
+                for track in self._retired
+                if track.retired_frame is not None
+                and self._frame_index - track.retired_frame
+                <= self._reid_max_inactive_frames
+            ]
+        if (self._reid_max_retired_tracks > 0
+                and len(self._retired) > self._reid_max_retired_tracks):
+            self._retired = self._retired[-self._reid_max_retired_tracks:]
 
-    def needs_appearance_features(
+    def unmatched_high_indices(
         self,
         detections: Sequence[ImageDetection],
-    ) -> bool:
-        """Return whether geometry alone cannot safely associate a person."""
+    ) -> List[int]:
+        """Return high-confidence detection indices unmatched by geometry alone."""
         high = [
             index
             for index, detection in enumerate(detections)
             if detection.score >= self._high_threshold
         ]
         if not high:
-            return False
+            return []
         if not self._tracks:
-            return True
+            return high
 
         features: List[AppearanceFeature] = [None] * len(detections)
         _, _, unmatched_high = _greedy_matches(
@@ -288,7 +299,14 @@ class ByteTrackTracker(PersonTracker):
             self._appearance_threshold,
             self._appearance_weight,
         )
-        return bool(unmatched_high)
+        return unmatched_high
+
+    def needs_appearance_features(
+        self,
+        detections: Sequence[ImageDetection],
+    ) -> bool:
+        """Return whether geometry alone cannot safely associate a person."""
+        return bool(self.unmatched_high_indices(detections))
 
     def update(
         self,
@@ -412,5 +430,8 @@ class ByteTrackTracker(PersonTracker):
             ):
                 track.retired_frame = self._frame_index
                 self._retired.append(track)
+        if (self._reid_max_retired_tracks > 0
+                and len(self._retired) > self._reid_max_retired_tracks):
+            self._retired = self._retired[-self._reid_max_retired_tracks:]
         self._tracks = active
         return sorted(results, key=lambda item: item.track_id)

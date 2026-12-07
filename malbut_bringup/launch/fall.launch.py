@@ -23,7 +23,10 @@ MODEL_CAMERA_HEIGHT_M = 0.119864
 ARGUMENTS = [
     'fall_monitor', 'fall_config', 'fall_pose_model_path', 'fall_pose_python_executable',
     'fall_pose_execution_provider', 'fall_pose_intra_op_num_threads',
-    'fall_pose_opencv_num_threads', 'fall_pose_allow_spinning', 'rgb_topic', 'odom_topic',
+    'fall_pose_opencv_num_threads', 'fall_pose_allow_spinning',
+    'fall_pose_candidate_confidence_threshold', 'fall_pose_max_detections',
+    'fall_pose_min_box_size', 'fall_pose_track_max_people', 'fall_reid_enabled',
+    'rgb_topic', 'odom_topic',
     'depth_topic', 'global_frame', 'fall_depth_aligned_to_rgb', 'fall_depth_camera_info_topic',
     'fall_camera_height_m', 'fall_camera_pitch_rad', 'fall_camera_roll_rad', 'fall_approach',
     'fall_full_view', 'fall_flow', 'robot_frame',
@@ -57,6 +60,18 @@ def _setup(context):
                 or not 0 <= pose_threads <= 256 or not 0 <= cv_threads <= 256
                 or pose_spinning not in ('true', 'false')):
             raise RuntimeError('Invalid fall pose execution options')
+        try:
+            pose_candidate_threshold = float(value('fall_pose_candidate_confidence_threshold'))
+            pose_max_detections = int(value('fall_pose_max_detections'))
+            pose_min_box_size = float(value('fall_pose_min_box_size'))
+            pose_track_max_people = int(value('fall_pose_track_max_people'))
+        except ValueError:
+            raise RuntimeError('Invalid fall pose crowd options') from None
+        if (not 0.0 < pose_candidate_threshold <= 0.45
+                or not 0 <= pose_max_detections <= 300
+                or not 0.0 <= pose_min_box_size < 1.0
+                or not 1 <= pose_track_max_people <= 128):
+            raise RuntimeError('Invalid fall pose crowd options')
         depth_on = value('fall_depth_aligned_to_rgb') == 'true'
         try:
             camera_height = float(value('fall_camera_height_m'))
@@ -90,7 +105,10 @@ def _setup(context):
                 'pose_allow_spinning': pose_spinning == 'true',
                 'pose_opencv_num_threads': cv_threads,
                 'pose_inference_fps': 5.0,
-                'pose_candidate_confidence_threshold': 0.10,
+                'pose_candidate_confidence_threshold': pose_candidate_threshold,
+                'pose_max_detections': pose_max_detections,
+                'pose_min_box_size': pose_min_box_size,
+                'pose_track_max_people': pose_track_max_people,
                 **pose_depth,
             }],
         )
@@ -112,7 +130,8 @@ def _setup(context):
                          # Look at the whole body before asking; needs the approach.
                          'full_view_enabled': approach_on and value('fall_full_view') == 'true',
                          # The one fall check: the same switch goes to the fall rules.
-                         'flow_enabled': value('fall_flow') == 'true'}],
+                         'flow_enabled': value('fall_flow') == 'true',
+                         'reid_enabled': value('fall_reid_enabled') == 'true'}],
             remappings=[(fall_image_topic, value('rgb_topic'))],
         )
 

@@ -13,6 +13,8 @@ lidar_foreground_preprocessor:
     minimum_cluster_density_points_per_m: 5.0
     maximum_cluster_points: 120
     maximum_cluster_extent_m: 0.80
+    maximum_range_m: 4.5
+    maximum_clusters: 30
     # Preserve the previous follower behavior: briefly queue the newest scan
     # until its exact measurement-time TF becomes available.
     sensor_transform_queue_timeout_s: 0.30
