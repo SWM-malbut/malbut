@@ -54,6 +54,13 @@ def defaults():
         'fall_pose_intra_op_num_threads': '2',
         'fall_pose_allow_spinning': 'false',
         'fall_pose_opencv_num_threads': '1',
+        'fall_pose_candidate_confidence_threshold': '0.20',
+        'fall_pose_max_detections': '12',
+        'fall_pose_min_box_size': '0.14',
+        'fall_pose_track_max_people': '12',
+        # Background CPU OSNet ReID in the fall monitor: off by default for crowded
+        # venues so place-based tracking runs without blocking the asyncio event loop.
+        'fall_reid_enabled': 'false',
         # One switch: the Pose floor height (bed or sofa is not a fall) and the
         # monitor's map places use the same depth. On since 2026-10-08: person
         # following already reads this depth/RGB pair as aligned on the robot and

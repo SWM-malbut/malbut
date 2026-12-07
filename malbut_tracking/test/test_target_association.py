@@ -93,3 +93,28 @@ def test_camera_lidar_fusion_rejects_a_neighboring_obstacle():
         maximum_lateral_error_m=0.30,
         maximum_range_error_m=1.0,
     ) is None
+
+
+def test_acquisition_with_robot_position_picks_closest_person_and_track_bonus_holds_lock():
+    """Crowd acquisition prefers nearest foreground person; track ID breaks close ties."""
+    acquired = select_target_candidate(
+        [_candidate(0, 1.2, 0.60, 'near'), _candidate(1, 3.8, 0.95, 'far')],
+        predicted_position=None,
+        robot_position=Point2D(0.0, 0.0),
+    )
+    assert acquired is not None and acquired.observed_track_id == 'near'
+
+    kept = select_target_candidate(
+        [_candidate(0, 2.05, 0.95, 'passerby'), _candidate(1, 2.25, 0.70, 'locked')],
+        predicted_position=Point2D(2.0, 0.0),
+        preferred_track_id='locked',
+    )
+    assert kept is not None and kept.observed_track_id == 'locked'
+
+    # A stale track far away still loses to a close continuous detection.
+    continuous = select_target_candidate(
+        [_candidate(0, 5.0, 0.99, 'locked'), _candidate(1, 1.1, 0.80, 'new')],
+        predicted_position=Point2D(1.0, 0.0),
+        preferred_track_id='locked',
+    )
+    assert continuous is not None and continuous.observed_track_id == 'new'

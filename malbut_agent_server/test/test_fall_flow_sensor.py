@@ -860,3 +860,33 @@ def test_locally_blocked_provider_answers_immediately_without_rate_limit_starvat
         assert ok['verdict'] == 'suspect' and len(cloud.calls) == 1
     finally:
         journal.close()
+
+
+def test_disabled_reid_answers_compare_immediately_and_rate_limited_queue_prioritizes_incidents(
+    robot,
+):
+    from malbut_agent_server.application.fall_appearance import FallAppearance
+
+    sensor, clock, _, _ = robot
+    sensor._appearance = FallAppearance(enabled=False)
+    advance(sensor, clock, 2)
+    messages(sensor)
+    sensor.apply(dict(action='compare', request_id='r-instant',
+                      a=dict(track='a', at=90.0), b=dict(track='b', at=clock.value)))
+    reply, = messages(sensor, 'fall_appearance')
+    assert reply == dict(kind='fall_appearance', request_id='r-instant', similarity=None)
+
+    # Saturate per-minute budget and enqueue speculative crowd filters; an incident look
+    # jumps ahead and overflowing crowd filters receive an explicit cloud_rate_limited reply.
+    for _ in range(sensor.policy.max_calls_per_minute):
+        sensor._calls.append(clock.value)
+    for idx in range(sensor.policy.max_calls_per_minute):
+        sensor.apply(dict(action='look', what='filter', look_id=f'f-{idx}',
+                          sighting_id=f's-{idx}'))
+    sensor.apply(dict(action='look', what='filter', look_id='f-overflow',
+                      sighting_id='s-overflow'))
+    overflow, = messages(sensor, 'fall_look_result')
+    assert (overflow['look_id'], overflow['verdict'], overflow['reason']) == (
+        'f-overflow', 'failed', 'cloud_rate_limited')
+    sensor.apply(dict(action='look', what='posture', look_id='p-active', incident_id='i1'))
+    assert sensor._looks[0].look_id == 'p-active'

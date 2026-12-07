@@ -13,7 +13,7 @@ from typing import Deque, Dict, Mapping, Optional, Tuple
 from uuid import uuid4
 
 from .aurora_depth import TORSO_KEYPOINTS
-from .pose import PersonPose
+from .pose import PersonPose, box_iou
 from .pose_tracker import PoseTrackingResult
 
 
@@ -315,7 +315,11 @@ class FallCandidateDetector:
                               associationUsable=bool(
                                   feature and feature.usable and track.state == "tracked"
                                   and track.confidence_level == "strong"
-                                  and not result.unassigned),
+                                  and track.pose is not None
+                                  and not any(
+                                      box_iou(track.pose.box, item.pose.box) >= 0.2
+                                      for item in result.unassigned
+                                  )),
                               subjectCheck=dict(state="unknown", reason="insufficient_observation"),
                               activeCandidateId=(state.candidate["candidateId"]
                                                  if state.candidate else None))

@@ -26,6 +26,32 @@ def test_predicted_pose_excluded():
     assert observed_people({'persons': [{'trackId': 12, 'observed': False}]}) == {}
 
 
+def test_observed_people_skips_weak_tentative_and_caps_crowd():
+    """Crowd scenes drop weak tentative flickers and keep the largest foreground tracks."""
+    persons = [{
+        'trackId': 'flicker',
+        'observed': True,
+        'confidenceLevel': 'weak',
+        'state': 'tentative',
+        'pose': {'box': {'left': 0.1, 'top': 0.1, 'right': 0.9, 'bottom': 0.9}, 'keypoints': []},
+    }]
+    for i in range(15):
+        size = 0.05 + i * 0.02
+        persons.append({
+            'trackId': f'p-{i}',
+            'observed': True,
+            'confidenceLevel': 'strong',
+            'state': 'tracked',
+            'pose': {
+                'box': {'left': 0.0, 'top': 0.0, 'right': size, 'bottom': size},
+                'keypoints': [],
+            },
+        })
+    kept = observed_people({'persons': persons}, max_people=4)
+    assert 'flicker' not in kept
+    assert set(kept) == {'p-14', 'p-13', 'p-12', 'p-11'}
+
+
 def test_speech_waits_for_playing_and_accepts_reordered_delivery():
     """Separate ROS topics may deliver PLAYING before the admitted text."""
     relay = object.__new__(DemoRelay)

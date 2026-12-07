@@ -35,6 +35,8 @@ PER_TRACK = 32         # 16 pairs (~80 s): exceeds LINK_S/SOLO_S (60 s) verdict 
 SEEN_FOR_S = 0.5       # in view this long before a track's first look
 SEEN_GAP_S = 1.0       # unseen longer than this: its time in view counts anew
 ENCODER_THREADS = 2    # per look on the robot: 6 threads 33 ms/184 ms CPU, 2 63 ms/123 ms
+MAX_TRACKS_PER_OBSERVE = 4
+MIN_BOX_AREA = 0.015
 MODEL = '~/.cache/malbut_perception/osnet_ain_x1_0_msmt17.onnx'
 
 
@@ -77,10 +79,17 @@ def _mean(looks):
 
 
 class FallAppearance:
-    def __init__(self, *, encode=None, decode=_decode, model_path=MODEL, loader=_load_encoder):
+    def __init__(
+        self, *, encode=None, decode=_decode, model_path=MODEL, loader=_load_encoder,
+        enabled=True, max_tracks_per_observe=MAX_TRACKS_PER_OBSERVE,
+        min_box_area=MIN_BOX_AREA,
+    ):
+        self.enabled = bool(enabled)
         self._encode, self._decode = encode, decode
         self._model_path, self._loader = model_path, loader
-        self._tried = encode is not None
+        self._max_tracks_per_observe = max(1, int(max_tracks_per_observe))
+        self._min_box_area = max(0.0, float(min_box_area))
+        self._tried = (not self.enabled) or (encode is not None)
         # YOLO track -> deque[(at, unit vector, first of its pair)]
         self._tracks = OrderedDict()
         # Earliest completed pair per track, kept until the track is forgotten so
@@ -92,9 +101,11 @@ class FallAppearance:
 
     @property
     def available(self):
-        return self._ready()
+        return self.enabled and self._ready()
 
     def _ready(self):
+        if not self.enabled:
+            return False
         if not self._tried:
             self._tried = True
             try:
@@ -106,6 +117,8 @@ class FallAppearance:
 
     def see(self, at, tracks):
         """The tracks of one frame: how long each has been in view without a break."""
+        if not self.enabled:
+            return
         for track in tracks:
             if not track:
                 continue
@@ -120,6 +133,8 @@ class FallAppearance:
             self._in_view.popitem(last=False)
 
     def due(self, track, at):
+        if not self.enabled:
+            return False
         looks = self._tracks.get(track)
         if not looks:
             # Its first look: not for a detection that flickers and is gone.
@@ -134,26 +149,42 @@ class FallAppearance:
 
     def want(self, track, since):
         """A comparison waits for this track's pair from ``since`` on: take it now."""
+        if not self.enabled:
+            return
         if not self.ready((track, since)):
             self._wanted[track] = since
             while len(self._wanted) > MAX_TRACKS:
                 self._wanted.pop(next(iter(self._wanted)))
 
-    def observe(self, at, jpeg, people):
-        """``people``: (track, box in 1/1 of the frame) of one frame, its JPEG."""
+    def _select_due(self, at, people):
         self.see(at, [track for track, _ in people])
-        wanted = [(track, box) for track, box in people
-                  if track and box is not None and self.due(track, at)]
-        if not wanted or not self._ready():
-            return
-        try:
-            image = self._decode(jpeg)
-            height, width = image.shape[:2]
-            vectors = self._encode(image, [(b[0] * width, b[1] * height, b[2] * width,
-                                            b[3] * height) for _, b in wanted])
-        except Exception:
-            self.failures += 1
-            return
+        if not self.enabled:
+            return []
+        wanted = []
+        for track, box in people:
+            if not track or box is None or not self.due(track, at):
+                continue
+            area = max(0.0, box[2] - box[0]) * max(0.0, box[3] - box[1])
+            if track not in self._wanted and area < self._min_box_area:
+                continue
+            wanted.append((area, track, box))
+        if not wanted:
+            return []
+        if len(wanted) > self._max_tracks_per_observe:
+            wanted.sort(key=lambda item: (item[1] not in self._wanted, -item[0]))
+            wanted = wanted[:self._max_tracks_per_observe]
+        return [(track, box) for _, track, box in wanted]
+
+    def _encode_jpeg(self, jpeg, wanted):
+        """Pure CPU decode + OSNet inference; safe to run in a worker thread."""
+        if not self._ready():
+            return None
+        image = self._decode(jpeg)
+        height, width = image.shape[:2]
+        return self._encode(image, [(b[0] * width, b[1] * height, b[2] * width,
+                                     b[3] * height) for _, b in wanted])
+
+    def _commit(self, at, wanted, vectors):
         for (track, _), vector in zip(wanted, vectors):
             if vector is None:
                 continue  # Too small to describe.
@@ -173,6 +204,19 @@ class FallAppearance:
             dropped = self._tracks.popitem(last=False)[0]
             self._first_pair.pop(dropped, None)
             self._wanted.pop(dropped, None)
+
+    def observe(self, at, jpeg, people):
+        """``people``: (track, box in 1/1 of the frame) of one frame, its JPEG."""
+        wanted = self._select_due(at, people)
+        if not wanted or not self._ready():
+            return
+        try:
+            vectors = self._encode_jpeg(jpeg, wanted)
+        except Exception:
+            self.failures += 1
+            return
+        if vectors is not None:
+            self._commit(at, wanted, vectors)
 
     def _pairs(self, track):
         looks = list(self._tracks.get(track, ()))

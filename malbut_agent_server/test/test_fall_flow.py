@@ -1455,3 +1455,31 @@ def test_wait_alert_with_queued_incident_does_not_charge_other_incidents_time():
     robot.arrival('same_object')
     assert robot.active() == first
     assert robot.flow.incidents[first].state == 'open'
+
+
+def test_crowd_candidate_cap_rate_limit_drop_and_uncertain_same_track_dedup():
+    from malbut_agent_server.fall_rules.fall_flow import MAX_CANDIDATES
+
+    robot = Robot()
+    # Two close people become uncertain; repeated sightings on the exact same track
+    # must reuse the pending candidate instead of flooding VLM filter looks.
+    for _ in range(3):
+        robot.frame(person('a', (3.0, 1.0)), person('b', (3.2, 1.0)))
+        robot.now += 0.2
+    s_b1, out1 = robot.see(track='b', point=(3.2, 1.0), box=LEFT)
+    assert len(looks(out1, 'filter')) == 1
+    _, out2 = robot.see(track='b', point=(3.2, 1.0), box=LEFT)
+    assert not looks(out2, 'filter')
+
+    # Fill up to MAX_CANDIDATES with distinct people; extra non-fall sightings are capped.
+    for idx in range(MAX_CANDIDATES + 2):
+        robot.see(track=f'crowd-{idx}', point=(10.0 + idx * 3.0, 0.0))
+    assert len(robot.flow.candidates) == MAX_CANDIDATES
+
+    # Local cloud_rate_limited failure while other checks exist must not fail open.
+    robot.flow.filter_answered(
+        s_b1.sighting_id, 'failed', robot.now, reason='cloud_rate_limited',
+    )
+    out = robot.take()
+    assert records(out, 'candidate_dropped') == ['cloud_rate_limited']
+    assert not robot.flow.incidents

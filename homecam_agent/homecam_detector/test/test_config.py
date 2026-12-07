@@ -91,9 +91,14 @@ def test_pose_tracking_limits_and_threshold_order() -> None:
         "pose_track_max_gap_sec": (0, -1),
         "pose_track_min_observations": (1, 0, True, 2.5),
         "pose_track_max_people": (0, 129, True, 2.5),
+        "pose_max_detections": (-1, 301, True, 2.5),
+        "pose_min_box_size": (-0.1, 1.0, float("nan"), float("inf"), True),
     }.items():
         for value in values:
             assert validate_config(replace(VALID, **{field: value}))
+    assert validate_config(
+        replace(VALID, pose_max_detections=12, pose_min_box_size=0.14)
+    ) == []
 
 
 def test_fall_candidate_window_parameters_are_validated():

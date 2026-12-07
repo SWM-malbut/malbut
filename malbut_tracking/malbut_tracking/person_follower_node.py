@@ -1580,9 +1580,17 @@ class PersonFollowerNode(Node):
             now_s,
             float(self.get_parameter('prediction_horizon_s').value),
         )
+        robot_position = None
+        if predicted is None:
+            try:
+                robot_position, _ = self._robot_pose()
+            except TransformException:
+                robot_position = None
         selected = select_target_candidate(
             candidates,
             predicted,
+            robot_position=robot_position,
+            preferred_track_id=self._detector_track_id,
         )
         if selected is None:
             return None

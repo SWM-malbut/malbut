@@ -15,21 +15,52 @@ BONES = (
     ('right_hip', 'right_knee'), ('right_knee', 'right_ankle'),
 )
 
+_MAX_OVERLAY_PEOPLE = 8
+_MAX_OVERLAY_OBJECTS = 8
+_STATUS_MIN_INTERVAL_S = 0.4
+_CV2_MOD = None
+_NP_MOD = None
 
-def observed_people(payload):
+
+def _vision_libs():
+    global _CV2_MOD, _NP_MOD
+    if _CV2_MOD is None:
+        import cv2
+        import numpy as np
+        cv2.setNumThreads(1)
+        _CV2_MOD, _NP_MOD = cv2, np
+    return _CV2_MOD, _NP_MOD
+
+
+def _box_area(points):
+    low = points.get('box_min')
+    high = points.get('box_max')
+    if low is None or high is None:
+        return 0.0
+    return max(0.0, high[0] - low[0]) * max(0.0, high[1] - low[1])
+
+
+def observed_people(payload, *, max_people=12):
     """Keep observed tracks in source-image coordinates, including only visible joints."""
-    people = {}
+    candidates = []
     for person in payload.get('persons', []):
         pose = person.get('pose')
         if not person.get('observed') or not pose:
+            continue
+        if (person.get('confidenceLevel') == 'weak'
+                and person.get('state') == 'tentative'):
             continue
         points = {p['name']: (p['x'], p['y']) for p in pose['keypoints']
                   if p['confidence'] >= 0.35}
         box = pose['box']
         points['box_min'] = (box['left'], box['top'])
         points['box_max'] = (box['right'], box['bottom'])
-        people[person['trackId']] = points
-    return people
+        area = max(0.0, box['right'] - box['left']) * max(0.0, box['bottom'] - box['top'])
+        candidates.append((area, person['trackId'], points))
+    if max_people and len(candidates) > max_people:
+        candidates.sort(key=lambda item: -item[0])
+        candidates = candidates[:max_people]
+    return {track_id: points for _, track_id, points in candidates}
 
 
 def aligned_people(samples, stamp):
@@ -51,7 +82,7 @@ def aligned_people(samples, stamp):
     return nearest[1] if nearest and abs(nearest[0]-stamp) <= 0.075 else {}
 
 
-def object_boxes(message):
+def object_boxes(message, *, max_objects=_MAX_OVERLAY_OBJECTS):
     """Read the detector's class names and boxes in original RGB pixels."""
     boxes = []
     for detection in message.detections:
@@ -61,13 +92,15 @@ def object_boxes(message):
         if size.x > 0 and size.y > 0:
             boxes.append((detection.class_name, center.x-size.x/2, center.y-size.y/2,
                           center.x+size.x/2, center.y+size.y/2))
+    if max_objects and len(boxes) > max_objects:
+        boxes.sort(key=lambda b: -(b[3]-b[1])*(b[4]-b[2]))
+        boxes = boxes[:max_objects]
     return boxes
 
 
-def annotate(msg, people, suspects, objects=()):
+def annotate(msg, people, suspects, objects=(), *, max_people=_MAX_OVERLAY_PEOPLE):
     """Draw on a private image copy, preserving the camera encoding and timestamp."""
-    import cv2
-    import numpy as np
+    cv2, np = _vision_libs()
     channels = {'bgr8': 3, 'rgb8': 3, 'rgba8': 4, 'bgra8': 4}.get(msg.encoding)
     if not (people or objects) or not channels:
         return msg
@@ -82,22 +115,26 @@ def annotate(msg, people, suspects, objects=()):
         top, bottom = round(max(0, y1)), round(min(h-1, y2))
         if left >= right or top >= bottom:
             continue
-        cv2.rectangle(pixels, (left, top), (right, bottom), green, 2)
+        cv2.rectangle(pixels, (left, top), (right, bottom), green, 2, cv2.LINE_8)
         cv2.putText(pixels, label, (left, max(14, top-4)), cv2.FONT_HERSHEY_SIMPLEX,
-                    0.45, green, 1, cv2.LINE_AA)
-    for track, joints in people.items():
-        red = (248, 77, 68) if msg.encoding.startswith('rgb') else (68, 77, 248)
+                    0.45, green, 1, cv2.LINE_8)
+    items = list(people.items())
+    if max_people and len(items) > max_people:
+        items.sort(key=lambda item: (item[0] not in suspects, -_box_area(item[1])))
+        items = items[:max_people]
+    red = (248, 77, 68) if msg.encoding.startswith('rgb') else (68, 77, 248)
+    for track, joints in items:
         color = (*red, 255) if track in suspects else (247, 249, 250, 255)
         pts = {k: (round(max(0, min(1, x))*(w-1)), round(max(0, min(1, y))*(h-1)))
                for k, (x, y) in joints.items() if math.isfinite(x) and math.isfinite(y)}
         if track in suspects and 'box_min' in pts and 'box_max' in pts:
-            cv2.rectangle(pixels, pts['box_min'], pts['box_max'], color, 2)
+            cv2.rectangle(pixels, pts['box_min'], pts['box_max'], color, 2, cv2.LINE_8)
         for a, b in BONES:
             if a in pts and b in pts:
-                cv2.line(pixels, pts[a], pts[b], color, 3, cv2.LINE_AA)
+                cv2.line(pixels, pts[a], pts[b], color, 3, cv2.LINE_8)
         for name, point in pts.items():
             if not name.startswith('box_'):
-                cv2.circle(pixels, point, 3, color, -1, cv2.LINE_AA)
+                cv2.circle(pixels, point, 3, color, -1, cv2.LINE_8)
     msg.step = w*channels
     data = array('B')
     data.frombytes(memoryview(pixels).cast('B'))
@@ -133,9 +170,13 @@ def main(args=None):
             self.poses = deque(maxlen=12)
             self.candidates = deque(maxlen=12)
             self.last_frame = -math.inf
+            self.last_status_at = -math.inf
+            self.last_status_payload = None
             self.camera = None
             self.last_pose_at = -math.inf
             self.last_objects_at = -math.inf
+            self.last_status_at = -math.inf
+            self.last_status_payload = None
             self.timer = None
             self.create_timer(0.25, self._check)
 
@@ -170,6 +211,8 @@ def main(args=None):
             self.poses.clear()
             self.candidates.clear()
             self.last_frame = -math.inf
+            self.last_status_at = -math.inf
+            self.last_status_payload = None
 
         def _check(self):
             if not self.session or time.monotonic() >= self.deadline:
@@ -190,7 +233,7 @@ def main(args=None):
             if self.camera is None:
                 self.camera = self.create_subscription(
                     Image, self.image_topic, self._frame, qos_profile_sensor_data)
-                self.timer = self.create_timer(1/45, self._render)
+                self.timer = self.create_timer(1/20, self._render)
 
         def _objects(self, msg):
             if not self.inputs or time.monotonic() >= self.deadline:
@@ -210,7 +253,9 @@ def main(args=None):
                 self.poses.clear()
                 self.candidates.clear()
                 self.last_frame = -math.inf
-            if stamp-self.last_frame >= 1/15-0.003:
+            self.last_status_at = -math.inf
+            self.last_status_payload = None
+            if stamp-self.last_frame >= 1/10-0.003:
                 self.last_frame = stamp
                 self.frames.append((time.monotonic(), stamp, msg.header.frame_id, msg))
 
@@ -243,8 +288,14 @@ def main(args=None):
                 stamp = data['captureTimeSec']
                 if not isinstance(stamp, (float, int)) or not math.isfinite(stamp):
                     return
-                suspects = {t['targetTrackId'] for t in data['tracks']
-                            if t.get('subjectCheck', {}).get('state') == 'suspected'}
+                suspects = {
+                    t['targetTrackId'] for t in data['tracks']
+                    if (t.get('activeCandidateId') is not None
+                        or t.get('status') == 'verification_candidate'
+                        or (t.get('subjectCheck', {}).get('state') == 'suspected'
+                            and (t.get('lowPostureSamples', 0) >= 2
+                                 or t.get('transitionSamples', 0) >= 2)))
+                }
                 self.candidates.append((stamp, suspects, data['frameId']))
             except (ValueError, TypeError, KeyError, AttributeError):
                 return
@@ -274,7 +325,11 @@ def main(args=None):
                 observed = next((p[1] for p in observations if p[0] == nearest[0]), None)
                 if observed is not None:
                     status = [len(observed), bool(nearest[1] & observed.keys())]
-                    self.status.publish(String(data=json.dumps(status)))
+                    if (status != self.last_status_payload
+                            or now - self.last_status_at >= _STATUS_MIN_INTERVAL_S):
+                        self.last_status_payload = status
+                        self.last_status_at = now
+                        self.status.publish(String(data=json.dumps(status)))
 
     rclpy.init(args=args)
     node = Overlay()

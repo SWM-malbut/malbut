@@ -32,7 +32,8 @@ class PersonReidentifierNode(Node):
             'yolo_detections_topic': '/yolo/detections',
             'detections_2d_topic': '/perception/person/detections_2d',
             'sync_queue_size': 10,
-            'opencv_num_threads': 4,
+            'opencv_num_threads': 2,
+            'max_detections': 0,
             'reid_backend': 'auto',
             'reid_model_path': str(
                 Path.home() / '.cache' / 'malbut_perception'
@@ -42,6 +43,8 @@ class PersonReidentifierNode(Node):
             'dnn_target': 'auto',
             'reid_cosine_threshold': 0.35,
             'reid_max_inactive_frames': 0,
+            'reid_max_retired_tracks': 0,
+            'reid_max_crops_per_frame': 0,
             'reid_feature_budget': 30,
             'reid_refresh_interval_frames': 3,
             'reid_minimum_crop_width': 16,
@@ -78,6 +81,12 @@ class PersonReidentifierNode(Node):
             reid_max_inactive_frames=self.get_parameter(
                 'reid_max_inactive_frames').value,
             feature_budget=self.get_parameter('reid_feature_budget').value,
+            reid_max_retired_tracks=self.get_parameter(
+                'reid_max_retired_tracks').value,
+        )
+        self._max_detections = int(self.get_parameter('max_detections').value)
+        self._max_crops_per_frame = int(
+            self.get_parameter('reid_max_crops_per_frame').value
         )
         self._frame_index = 0
         self._refresh_interval = self.get_parameter(
@@ -141,6 +150,10 @@ class PersonReidentifierNode(Node):
                      'reid_minimum_crop_height'):
             if self.get_parameter(name).value < 1:
                 raise ValueError(f'{name} must be positive')
+        for name in ('max_detections', 'reid_max_crops_per_frame',
+                     'reid_max_retired_tracks'):
+            if self.get_parameter(name).value < 0:
+                raise ValueError(f'{name} must be nonnegative')
         if self.get_parameter('reid_backend').value not in {
             'auto', 'osnet', 'histogram',
         }:
@@ -192,7 +205,10 @@ class PersonReidentifierNode(Node):
             return
         try:
             self._frame_index += 1
-            tracks = self._tracker.update(person_detections(message), None)
+            detections = person_detections(
+                message, max_detections=getattr(self, '_max_detections', 0),
+            )
+            tracks = self._tracker.update(detections, None)
             self._publisher.publish(identified_detections(message.header, tracks))
         except (RuntimeError, ValueError) as error:
             self.get_logger().warning(
@@ -210,18 +226,41 @@ class PersonReidentifierNode(Node):
             )
             return
         try:
-            detections = person_detections(message)
+            detections = person_detections(
+                message, max_detections=getattr(self, '_max_detections', 0),
+            )
             self._frame_index += 1
             refresh_due = (self._frame_index - 1) % self._refresh_interval == 0
             features = None
-            if self._encoder is not None and detections and (
-                refresh_due
-                or self._tracker.needs_appearance_features(detections)
-            ):
-                bgr = self._bridge.imgmsg_to_cv2(
-                    image, desired_encoding='bgr8',
-                )
-                features = self._encoder.encode(bgr, detections)
+            if self._encoder is not None and detections:
+                if refresh_due:
+                    target_indices = list(range(len(detections)))
+                else:
+                    target_indices = self._tracker.unmatched_high_indices(
+                        detections
+                    )
+                max_crops = getattr(self, '_max_crops_per_frame', 0)
+                if max_crops > 0 and len(target_indices) > max_crops:
+                    target_indices.sort(
+                        key=lambda idx: -(
+                            detections[idx].bbox.width
+                            * detections[idx].bbox.height
+                        )
+                    )
+                    target_indices = target_indices[:max_crops]
+                if target_indices:
+                    bgr = self._bridge.imgmsg_to_cv2(
+                        image, desired_encoding='bgr8',
+                    )
+                    if len(target_indices) == len(detections):
+                        features = self._encoder.encode(bgr, detections)
+                    else:
+                        encoded = self._encoder.encode(
+                            bgr, [detections[idx] for idx in target_indices],
+                        )
+                        features = [None] * len(detections)
+                        for idx, feat in zip(target_indices, encoded):
+                            features[idx] = feat
             tracks = self._tracker.update(detections, features)
             self._publisher.publish(
                 identified_detections(image.header, tracks)

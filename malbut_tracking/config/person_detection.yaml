@@ -16,23 +16,25 @@
     # when their image header shares a body-frame label with the point cloud.
     projection_frame: ''
     output_frame: ''
-    opencv_num_threads: 4
+    opencv_num_threads: 2
+    max_people_per_frame: 12
 
-    # Existing RGB-D range and bearing-only observation behavior, unchanged.
+    # Bound RGB-D projection to metric range so distant crowd visitors (>3 m)
+    # are not emitted at synthetic far-limit depths.
     depth_roi_scale: 0.45
     minimum_depth_m: 0.30
     maximum_depth_m: 3.0
     minimum_depth_samples: 20
     fallback_depth_scale: 1.0
-    enable_bearing_only_fallback: true
+    enable_bearing_only_fallback: false
     bearing_only_uncertainty_m: 2.0
     person_thickness_m: 0.35
 
     # Match aligned RGB-D first, then retain pairs until the identity result
-    # for that exact source RGB stamp arrives. No processing rate limit.
+    # for that exact source RGB stamp arrives. Keep queue bounded for Jetson RAM.
     sync_queue_size: 3
     sync_slop_sec: 0.02
-    identity_sync_queue_size: 60
+    identity_sync_queue_size: 10
     publish_debug_image: true
     debug_image_transport: compressed
     debug_jpeg_quality: 80

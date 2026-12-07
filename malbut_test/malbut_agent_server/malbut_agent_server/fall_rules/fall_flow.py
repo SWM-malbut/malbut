@@ -59,6 +59,8 @@ REDETECT_S = 300.0
 # Repeated alerts from the same place (1 m) within 10 minutes are grouped (decision 6,
 # mockup 55 ③). A changed reason or a new round of the same incident still alerts.
 GROUP_S, GROUP_M = 600.0, 1.0
+MAX_CANDIDATES = 6
+MAX_OPEN_INCIDENTS = 6
 
 FLOOR, OFF_FLOOR = 'floor', 'off_floor'
 POSTURE_PLACE = {'floor': FLOOR, 'floor_active': FLOOR, 'unclear': FLOOR,
@@ -362,6 +364,13 @@ class FallFlow:
                 self.memory.append(Memory(candidate.person, 'object', since=now))
             return
         del self.candidates[sighting_id]
+        if (verdict == 'failed' and reason == 'cloud_rate_limited'
+                and not candidate.sighting.fall_seen
+                and (self.active is not None or self.candidates
+                     or self._open_incident_count() >= MAX_OPEN_INCIDENTS)):
+            # Crowd rate-limit saturation must not fail open into phantom robot drives.
+            self._record('candidate_dropped', None, 'cloud_rate_limited', sighting_id=sighting_id)
+            return
         self._open(candidate.sighting, now, guard=verdict == 'guard',
                    look_id=look_id if verdict == 'suspect' else None, guard_reason=reason)
 
@@ -690,10 +699,28 @@ class FallFlow:
 
     # ------------------------------------------------------------ steps
 
+    def _open_incident_count(self):
+        return sum(1 for i in self.incidents.values() if i.state == 'open' and not i.over)
+
     def _candidate(self, s, now):
         if s.kind == 'cloud':  # Cloud's crosscheck already asked the same questions.
             self._open(s, now)
             return
+        if len(self.candidates) >= MAX_CANDIDATES:
+            if s.fall_seen:
+                evict = next(
+                    (key for key, item in self.candidates.items() if not item.sighting.fall_seen),
+                    None,
+                )
+                if evict is None:
+                    self._record('candidate_dropped', None, 'crowd_capacity',
+                                 sighting_id=s.sighting_id)
+                    return
+                del self.candidates[evict]
+            else:
+                self._record('candidate_dropped', None, 'crowd_capacity',
+                             sighting_id=s.sighting_id)
+                return
         candidate = Candidate(s, s.person)
         self.candidates[s.sighting_id] = candidate
         self._filter_look(candidate)
@@ -707,6 +734,9 @@ class FallFlow:
                                   track=s.track, ordinary_drops=not s.fall_seen))
 
     def _open(self, s, now, *, guard=False, look_id=None, guard_reason=None):
+        if not s.fall_seen and self._open_incident_count() >= MAX_OPEN_INCIDENTS:
+            self._record('candidate_dropped', None, 'crowd_capacity', sighting_id=s.sighting_id)
+            return
         incident = Incident(str(uuid4()), s, s.person, now, place=s.point,
                             uncertain=s.uncertain, scene_at=now)
         if s.fall_moment:
@@ -1024,7 +1054,15 @@ class FallFlow:
 
     def _candidate_match(self, s):
         if s.uncertain:
-            return None  # Maybe someone else: filtered separately.
+            return next((
+                c for c in self.candidates.values()
+                if c.person == s.person and (
+                    (s.track is not None and c.sighting.track == s.track)
+                    or (s.box is not None and c.sighting.box is not None
+                        and s.view == c.sighting.view
+                        and _iou(s.box, c.sighting.box) >= 0.5)
+                )
+            ), None)
         return next((c for c in self.candidates.values() if c.person == s.person), None)
 
     def _memory_match(self, s):
