@@ -5,7 +5,8 @@ from pathlib import Path
 from uuid import uuid4
 
 from launch import LaunchDescription
-from launch.actions import LogInfo, OpaqueFunction, SetEnvironmentVariable
+from launch.actions import DeclareLaunchArgument, LogInfo, OpaqueFunction, SetEnvironmentVariable
+from malbut_resource_monitor.launch_support import record_first
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
@@ -148,11 +149,22 @@ def _setup(context):
                 'map_topic': value('patrol_costmap_topic'),
                 'robot_frame': value('robot_frame'), 'rgb_topic': value('rgb_topic'),
             }]))
-    return actions
+    startup = actions
+    if value('resource_monitor') == 'true':
+        return record_first(
+            startup, value('resource_log_root'), value('resource_topic_mode'),
+            interval=value('resource_interval_s'))
+    return startup
 
 
 def generate_launch_description():
     return LaunchDescription([
         *declarations(defaults()),
+        DeclareLaunchArgument('resource_monitor', default_value='true', choices=['true', 'false']),
+        DeclareLaunchArgument('resource_topic_mode', default_value='light',
+                              choices=['light', 'full']),
+        DeclareLaunchArgument('resource_interval_s', default_value='5.0'),
+        DeclareLaunchArgument('resource_log_root',
+                              default_value=str(Path.home() / '.ros/malbut/resource_logs')),
         OpaqueFunction(function=_setup),
     ])
