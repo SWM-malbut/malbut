@@ -2,6 +2,7 @@
 
 from malbut_bringup.perception_setup import validate_perception_files
 
+from launch.actions import SetEnvironmentVariable
 from launch.substitutions import LaunchConfiguration
 
 from malbut_bringup.launch_support import (
@@ -24,6 +25,8 @@ def _setup(context):
         value('python_executable'), value('reid_python_executable'),
         value('model_path'), value('reid_model_path'))
     actions = []
+    if not context.environment.get('OPENBLAS_NUM_THREADS'):
+        actions.append(SetEnvironmentVariable('OPENBLAS_NUM_THREADS', '1'))
     options = {name: value(name) for name in (
         'rgb_topic', 'depth_topic', 'camera_info_topic', 'model_path',
         'python_executable', 'reid_python_executable', 'device', 'reid_model_path',

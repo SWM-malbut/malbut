@@ -56,6 +56,8 @@ def _setup(context):
     # Shared microphone setup is local wiring, not a ROS readiness prerequisite.
     # A failure affects only the two microphone consumers, never navigation.
     actions = [SetEnvironmentVariable('need_compile', 'False')]
+    if not context.environment.get('OPENBLAS_NUM_THREADS'):
+        actions.append(SetEnvironmentVariable('OPENBLAS_NUM_THREADS', '1'))
     audio_env = {}
     if media and 'speech' in enabled and value('speech_input_device') == '0':
         try:
