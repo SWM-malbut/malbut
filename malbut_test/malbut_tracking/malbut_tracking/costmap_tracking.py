@@ -476,6 +476,30 @@ class ObstacleTargetTracker:
         self._last_target_observed = True
         return self.target
 
+    def handoff_walking_target(
+        self, stamp_seconds: float, horizon_s: float, minimum_speed_mps: float,
+    ) -> LabeledObstacle | None:
+        """Continue a missing leg only on one measured, co-moving neighbor."""
+        old = self._selected_track()
+        if (old is None or not old.confirmed or not old.misses
+                or not 0 < stamp_seconds - old.last_measurement_seconds <= horizon_s):
+            return None
+        prior = old.snapshot()  # Already predicted to the current scan.
+        observed = (self._tracks[i].snapshot() for i in self._observed_track_ids)
+        nearby = [track for track in observed
+                  if distance(track.position, prior.position) <= self._camera_label_gate_m]
+        if len(nearby) != 1:
+            return None
+        other = nearby[0]
+        a, b = prior.velocity, other.velocity
+        slower_speed = min(math.hypot(a.x, a.y), math.hypot(b.x, b.y))
+        if (not other.confirmed or slower_speed < minimum_speed_mps
+                or a.x * b.x + a.y * b.y <= 0
+                or distance(a, b) * horizon_s > self._camera_label_gate_m):
+            return None
+        return self.bind_observed_track(self._selected_label, other.track_id,
+                                        self._selected_detector_id)
+
     def predict_target(
         self,
         stamp_seconds: float,

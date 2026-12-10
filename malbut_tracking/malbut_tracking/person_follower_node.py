@@ -40,6 +40,7 @@ from .costmap_tracking import (
 from .follow_policy import (
     directed_recovery_turn,
     FollowCommand,
+    FollowDecision,
     FollowSettings,
     decide_follow_motion,
 )
@@ -1184,10 +1185,13 @@ class PersonFollowerNode(Node):
             clusters, stamp_s, split_assignment=self._local_only,
         )
         reassociated = None
-        # An unlabeled cluster is not proof the current visible person is
-        # still present. Do not postpone its reset by guessing a replacement.
-        # Preserve the legacy fallback for registered targets on saved maps.
-        if (labeled is None and not self._local_only
+        if (labeled is None and gate_center is not None and fresh_camera_position is None
+                and self._target_mode == FollowPerson.Goal.VISIBLE_PERSON):
+            labeled = self._obstacle_tracker.handoff_walking_target(
+                stamp_s, float(self.get_parameter('prediction_horizon_s').value),
+                float(self.get_parameter('dynamic_rebind_minimum_speed_mps').value),
+            )
+        elif (labeled is None and not self._local_only
                 and self._target_mode == FollowPerson.Goal.REGISTERED_PERSON):
             reassociated = self._rebind_unique_moving_lidar_target(stamp_s)
             if reassociated is not None:
@@ -1901,6 +1905,22 @@ class PersonFollowerNode(Node):
         )
         self._current_distance = None if bearing_only else decision.goal.target_distance
         previous_command = self._last_motion_command
+        if (not recovery and not bearing_only
+                and self._tracking_source in {'lidar', 'lidar_proximity'}
+                and decision.command in {FollowCommand.RETREAT, FollowCommand.NAVIGATE}):
+            # Turn toward a measured person before driving blind to the rear.
+            try:
+                _, heading = self._robot_pose()
+            except TransformException:
+                self._path_planner.cancel()
+                self._nav2.cancel()
+                return
+            half_fov = 0.5 * float(self.get_parameter('camera_horizontal_fov_rad').value)
+            keep_facing = (decision.command == FollowCommand.RETREAT
+                           or previous_command == FollowCommand.ALIGN)
+            turn_at = half_fov if keep_facing else math.pi / 2
+            if abs(normalize_angle(decision.goal.yaw - heading)) >= turn_at:
+                decision = FollowDecision(FollowCommand.ALIGN, decision.goal, 'face LiDAR target')
         if decision.command != previous_command:
             self._reset_tracking_plan_cadence()
         self._last_motion_command = decision.command

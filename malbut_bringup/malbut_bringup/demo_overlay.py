@@ -221,6 +221,7 @@ def main(args=None):
             elif not self.inputs:
                 for kind, topic, callback in (
                         (String, '/homecam/person_poses', self._pose),
+                        (String, '/malbut/demo/person_poses', self._pose),
                         (String, '/homecam/fall_candidates', self._candidate),
                         (DetectionArray, '/yolo/detections', self._objects)):
                     self.inputs.append(self.create_subscription(
