@@ -1,8 +1,19 @@
 /**:
   ros__parameters:
     # DJI Mic Mini / USB wireless lavalier profile for Jetson.
-    # Routes STT input to DJI while keeping all default STT/VAD/turn-detection behavior unchanged.
-    input_pulse_source: "match:DJI"  # Auto-matches the DJI USB Audio PulseAudio source.
-    aec_backend: none                # Close-talk wireless mic does not use XFM pulse_reference AEC.
-    barge_in_mode: legacy            # Keep input closed during TTS playback without AEC.
-    wake_input_gain: 1.0             # DJI USB Audio already delivers strong close-talk levels.
+    # Routes STT input to DJI with low-contention CPU threads and noise_guard gating.
+    input_pulse_source: "match:DJI"   # Auto-matches the DJI USB Audio PulseAudio source.
+    aec_backend: none                 # Close-talk wireless mic does not use XFM pulse_reference AEC.
+    barge_in_mode: legacy             # Keep input closed during TTS playback without AEC.
+    cpp_threads: 2                    # Avoid 6-core contention during CUDA Whisper decode.
+    wake_input_gain: 1.0              # DJI USB Audio already delivers strong close-talk levels.
+    wake_min_speech_s: 0.16           # Reject <160 ms clicks/coughs before wake Whisper runs.
+    short_speech_guard: true          # Reject short bursts hallucinated as long Korean text.
+    high_pass_hz: 100.0               # Strip low-frequency HVAC / motor / handling rumble.
+    noise_suppression_mode: vad_only  # Suppress stationary noise on VAD stream without distorting ASR.
+    noise_suppression_level: 2        # WebRTC NS level 2 (18 dB suppression).
+    vad_threshold: 0.6                # Stricter Silero voice probability threshold.
+    vad_min_rms_dbfs: -45.0           # Near-field energy floor calibrated for DJI lavalier mic.
+    vad_snr_margin_db: 7.0            # Adaptive onset headroom above ambient noise floor.
+    vad_sustain_margin_db: 4.0        # Relax by 4 dB mid-utterance to preserve trailing syllables.
+    vad_hangover_ms: 160              # Short hangover for trailing Korean syllables.

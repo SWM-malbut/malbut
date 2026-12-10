@@ -5,7 +5,7 @@ malbut_stt:
     stt_model_path: ""
     stt_library_path: ""
     cpp_use_gpu: true
-    cpp_threads: 6
+    cpp_threads: 2
     max_utterance_s: 0.0  # No total duration limit; accumulate text until the endpoint.
     max_buffer_s: 60.0  # Retained PCM/backlog only; acknowledged prefixes are released.
     stt_decode_timeout_s: 30.0

@@ -906,7 +906,14 @@ def test_setup_pin_mic_cli_detects_dji_warns_speaker_hijack_and_writes_yaml(
     assert merged['turn_detection'] == 'adaptive_fused'
     assert merged['input_pulse_source'] == 'match:DJI'
     assert merged['aec_backend'] == 'none'
+    assert merged['cpp_threads'] == 2
     assert merged['wake_input_gain'] == 1.0
+    assert merged['wake_min_speech_s'] == 0.16
+    assert merged['short_speech_guard'] is True
+    assert merged['high_pass_hz'] == 100.0
+    assert merged['noise_suppression_mode'] == 'vad_only'
+    assert merged['vad_min_rms_dbfs'] == -45.0
+    assert merged['vad_snr_margin_db'] == 7.0
     assert 'aec_source' not in merged
     assert setup_pin_mic.main(['--revert', '--config-path', str(cfg)]) == 0
     assert cfg.read_text(encoding='utf-8') == original

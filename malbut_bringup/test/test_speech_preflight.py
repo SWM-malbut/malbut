@@ -32,7 +32,7 @@ def checks(monkeypatch):
 def test_default_preflight_checks_xfm_device_zero(checks):
     assert preflight.main([]) == 0
     assert checks.calls[-1] == (
-        'check_stt', ('', ''), {'device_index': 0, 'cpp_threads': 6},
+        'check_stt', ('', ''), {'device_index': 0, 'cpp_threads': 2},
     )
 
 

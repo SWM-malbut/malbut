@@ -155,7 +155,18 @@ def render_pin_mic_yaml(
         'input_pulse_source': selector,
         'aec_backend': 'none',
         'barge_in_mode': 'legacy',
+        'cpp_threads': 2,
         'wake_input_gain': 1.0,
+        'wake_min_speech_s': 0.16,
+        'short_speech_guard': True,
+        'high_pass_hz': 100.0,
+        'noise_suppression_mode': 'vad_only',
+        'noise_suppression_level': 2,
+        'vad_threshold': 0.6,
+        'vad_min_rms_dbfs': -45.0,
+        'vad_snr_margin_db': 7.0,
+        'vad_sustain_margin_db': 4.0,
+        'vad_hangover_ms': 160,
     })
     body = yaml.safe_dump({'/**': {'ros__parameters': merged}}, sort_keys=False, allow_unicode=True)
     return (
