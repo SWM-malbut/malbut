@@ -121,6 +121,39 @@ def test_label_coasts_through_short_occlusion_then_reacquires():
     assert reacquired.track.misses == 0
 
 
+@pytest.mark.parametrize("case", ["one", "ambiguous", "stationary", "opposite", "expired"])
+def test_handoff_when_only_the_other_leg_is_seen(case):
+    tracker = _tracker(camera_label_gate_m=0.4)
+
+    def clusters(t, include_first):
+        def at(x, y):
+            return ObstacleCluster(Point2D(x, y), 3, 0.08)
+        x = 1.0 + 0.4 * t
+        other_x = {"stationary": 1.4, "opposite": 1.8 - 0.4 * t}.get(case, x)
+        items = [at(other_x, 0.15)]
+        if include_first:
+            items.append(at(x, -0.15))
+        if case == "ambiguous":
+            items.append(at(x + 0.20, 0.10))
+        return items
+
+    for i in range(11):
+        tracker.update(clusters(i / 10, True), 1 + i / 10)
+    original = tracker.bind("person", Point2D(1.4, -0.15), "camera-id")
+    t = 1.8 if case == "expired" else 1.1
+    assert tracker.update(clusters(t, False), 1 + t) is None
+    rebound = tracker.handoff_walking_target(1 + t, 0.6, 0.1)
+    if case == "one":
+        assert rebound.label == original.label and rebound.detector_track_id == "camera-id"
+        assert rebound.track.track_id != original.track.track_id
+        for i in range(12, 18):
+            continued = tracker.update(clusters(i / 10, False), 1 + i / 10)
+            assert continued.track.track_id == rebound.track.track_id
+    else:
+        assert rebound is None
+        assert tracker.target.track.track_id == original.track.track_id
+
+
 def test_two_crossing_obstacles_keep_motion_consistent_identities():
     """Hungarian assignment and velocity prediction prevent nearest swaps."""
     tracker = _tracker(
