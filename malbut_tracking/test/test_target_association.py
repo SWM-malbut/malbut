@@ -133,3 +133,54 @@ def test_visible_acquisition_keeps_confidence_and_requires_a_plausible_id_change
         maximum_residual_m=0.50,
     )
     assert continuous is not None and continuous.observed_track_id == 'new'
+
+
+def test_expired_prediction_reacquires_near_fallback_reference_without_lockout():
+    """Without Re-ID, a new ID near the last known pose must still reacquire."""
+    reappeared = _candidate(0, 2.3, 0.85, 'new-id')
+    distant = _candidate(1, 6.5, 0.95, 'stranger')
+    selected = select_target_candidate(
+        [reappeared, distant],
+        predicted_position=None,
+        preferred_track_id='old-id',
+        fallback_reference=Point2D(2.0, 0.0),
+        fallback_maximum_residual_m=2.0,
+    )
+    assert selected == reappeared
+
+    # A distant stranger outside the fallback radius is still rejected.
+    rejected = select_target_candidate(
+        [distant],
+        predicted_position=None,
+        preferred_track_id='old-id',
+        fallback_reference=Point2D(2.0, 0.0),
+        fallback_maximum_residual_m=2.0,
+    )
+    assert rejected is None
+
+
+def test_sole_bearing_candidate_can_bridge_id_switch_but_crowd_bearing_cannot():
+    """A lone person's ray may bridge brief depth loss; crowded rays may not."""
+    ray_candidate = TargetCandidate(
+        source_index=0,
+        position=Point2D(3.0, 0.0),
+        confidence=0.85,
+        observed_track_id='new-id',
+        ray_origin=Point2D(0.0, 0.0),
+    )
+    selected = select_target_candidate(
+        [ray_candidate],
+        predicted_position=Point2D(2.0, 0.1),
+        preferred_track_id='old-id',
+        maximum_residual_m=0.85,
+    )
+    assert selected == ray_candidate
+
+    other = _candidate(1, 5.0, 0.90, 'other')
+    ambiguous = select_target_candidate(
+        [ray_candidate, other],
+        predicted_position=Point2D(2.0, 0.1),
+        preferred_track_id='old-id',
+        maximum_residual_m=0.85,
+    )
+    assert ambiguous is None

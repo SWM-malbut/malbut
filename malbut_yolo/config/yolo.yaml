@@ -12,4 +12,5 @@
     image_reliability: 2  # sensor-data BEST_EFFORT, queue depth 1 upstream
     opencv_num_threads: 4
     classes: [0]  # COCO person
-    max_fps: 10.0
+    # Unthrottled (0.0): a 10 Hz cap quantizes a 15 Hz camera down to ~6-7 Hz.
+    max_fps: 0.0

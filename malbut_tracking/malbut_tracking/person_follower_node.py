@@ -124,6 +124,34 @@ def _range_variance(detection: Detection3D) -> float:
     )
 
 
+def _optional_float_parameter(node, name: str, default: float) -> float:
+    """Read a declared float parameter while tolerating minimal test stubs."""
+    try:
+        return float(node.get_parameter(name).value)
+    except (KeyError, rclpy.exceptions.ParameterNotDeclaredException):
+        return default
+
+
+def _estimated_closing_speed(
+    node,
+    robot_position: Point2D,
+    target_position: Point2D,
+    target_distance: float,
+) -> float:
+    """Return non-negative target speed toward the robot from the latest estimate."""
+    max_speed = float(node.get_parameter('maximum_person_speed_mps').value)
+    if target_distance <= 1e-6:
+        return max_speed
+    estimate = getattr(node._camera_estimator, 'estimate', None)
+    velocity = getattr(estimate, 'velocity', None)
+    if velocity is None:
+        return 0.0
+    ux = (robot_position.x - target_position.x) / target_distance
+    uy = (robot_position.y - target_position.y) / target_distance
+    closing = max(0.0, velocity.x * ux + velocity.y * uy)
+    return min(closing, max_speed)
+
+
 class PersonFollowerNode(Node):
     """Resolve one map-frame person position and follow it through Nav2."""
 
@@ -402,7 +430,7 @@ class PersonFollowerNode(Node):
         self.declare_parameter('odometry_frame', 'odom')
         self.declare_parameter('robot_frame', 'base_footprint')
         self.declare_parameter('minimum_confidence', 0.20)
-        self.declare_parameter('acquisition_minimum_confidence', 0.50)
+        self.declare_parameter('acquisition_minimum_confidence', 0.45)
         self.declare_parameter('tracker_process_variance', 1.0)
         self.declare_parameter('tracker_measurement_variance', 0.04)
         self.declare_parameter('mahalanobis_gate', 9.21)
@@ -410,6 +438,7 @@ class PersonFollowerNode(Node):
         self.declare_parameter('maximum_missed_updates', 4)
         self.declare_parameter('maximum_coast_time_s', 3.0)
         self.declare_parameter('camera_label_gate_m', 0.40)
+        self.declare_parameter('camera_reassociation_gate_m', 0.85)
         self.declare_parameter('camera_lidar_range_gate_m', 1.00)
         self.declare_parameter('lidar_candidate_gate_m', 0.70)
         self.declare_parameter('camera_lidar_fusion_freshness_s', 0.40)
@@ -433,6 +462,7 @@ class PersonFollowerNode(Node):
         self.declare_parameter('approach_prediction_horizon_s', 0.75)
         self.declare_parameter('approach_speed_threshold_mps', 0.10)
         self.declare_parameter('bearing_only_variance_threshold_m2', 1.0)
+        self.declare_parameter('bearing_unknown_hold_s', 1.0)
         # Nav2 still resolves a blocked destination within its native tolerance.
         # These two only bound the camera-ray target and checked line fallback.
         self.declare_parameter('goal_maximum_cost', 80)
@@ -442,11 +472,11 @@ class PersonFollowerNode(Node):
         self.declare_parameter('goal_pullback_step_m', 0.50)
         self.declare_parameter('goal_initial_pullback_m', 0.50)
         self.declare_parameter('observation_loss_debounce_s', 0.75)
-        self.declare_parameter('visible_target_forget_s', 3.0)
+        self.declare_parameter('visible_target_forget_s', 12.0)
         self.declare_parameter('recovery_direction_minimum_turn_rad', 0.70)
         self.declare_parameter('recovery_waypoint_tolerance_m', 0.08)
         self.declare_parameter('recovery_scan_angle_rad', 4.71238898)
-        self.declare_parameter('prediction_horizon_s', 0.60)
+        self.declare_parameter('prediction_horizon_s', 0.80)
         self.declare_parameter('recovery_spin_allowance_s', 12.0)
         self.declare_parameter('transform_timeout_s', 0.10)
         self.declare_parameter('sensor_transform_queue_timeout_s', 0.30)
@@ -475,6 +505,12 @@ class PersonFollowerNode(Node):
         forget_s = float(self.get_parameter('visible_target_forget_s').value)
         if not math.isfinite(forget_s) or forget_s <= 0.0:
             raise ValueError('visible_target_forget_s must be finite and positive')
+        reassoc_gate_m = float(self.get_parameter('camera_reassociation_gate_m').value)
+        if not math.isfinite(reassoc_gate_m) or reassoc_gate_m <= 0.0:
+            raise ValueError('camera_reassociation_gate_m must be finite and positive')
+        bearing_hold_s = float(self.get_parameter('bearing_unknown_hold_s').value)
+        if not math.isfinite(bearing_hold_s) or bearing_hold_s < 0.0:
+            raise ValueError('bearing_unknown_hold_s must be finite and non-negative')
         for parameter_name in (
             'navigation_retry_delay_s',
             'nav2_planning_timeout_s',
@@ -968,15 +1004,28 @@ class PersonFollowerNode(Node):
                 and self._last_metric_camera_id == detector_id
                 and self._last_target_pose.header.frame_id
             ):
-                freshness = float(self.get_parameter('camera_lidar_fusion_freshness_s').value)
-                speed = float(self.get_parameter('maximum_person_speed_mps').value)
-                last = self._last_target_pose.pose.position
-                free_range = distance(robot_position, Point2D(last.x, last.y)) - speed * freshness
-                expires = self._last_metric_target_s + freshness
-                if now_s < expires and free_range > (
-                    self._settings.desired_distance_m + self._settings.distance_tolerance_m
-                ):
-                    self._bearing_hold_until_s = expires
+                hold_s = _optional_float_parameter(
+                    self,
+                    'bearing_unknown_hold_s',
+                    float(self.get_parameter('camera_lidar_fusion_freshness_s').value),
+                )
+                expires = self._last_metric_target_s + hold_s
+                remaining = expires - now_s
+                if hold_s > 0.0 and remaining > 0.0:
+                    last = self._last_target_pose.pose.position
+                    last_point = Point2D(last.x, last.y)
+                    last_distance = distance(robot_position, last_point)
+                    closing_speed = _estimated_closing_speed(
+                        self, robot_position, last_point, last_distance,
+                    )
+                    # Reserve modest clearance above the estimated closing rate;
+                    # Nav2 DWB and the live LiDAR local costmap still guard collisions.
+                    safety_speed = max(0.35, closing_speed)
+                    free_range = last_distance - safety_speed * min(remaining, hold_s)
+                    if free_range > (
+                        self._settings.desired_distance_m + self._settings.distance_tolerance_m
+                    ):
+                        self._bearing_hold_until_s = expires
             if self._bearing_hold_until_s is None:
                 self._align_with_target(yaw)
         self._publish_feedback()
@@ -1712,6 +1761,8 @@ class PersonFollowerNode(Node):
         horizon = float(self.get_parameter('prediction_horizon_s').value)
         predicted = self._camera_estimator.predict(stamp_s, horizon)
         maximum_residual = math.inf
+        fallback_reference = None
+        fallback_maximum_residual = math.inf
         if preferred_id:
             labeled = self._obstacle_tracker.target
             estimate = self._camera_estimator.estimate
@@ -1728,11 +1779,47 @@ class PersonFollowerNode(Node):
                 )
                 reference_s = labeled.stamp_seconds
             elapsed = max(0.0, stamp_s - reference_s) if reference_s is not None else 0.0
-            maximum_residual = min(
+            reassoc_floor = max(
+                float(self.get_parameter('camera_label_gate_m').value),
+                _optional_float_parameter(self, 'camera_reassociation_gate_m', 0.85),
+            )
+            reassoc_cap = max(
+                reassoc_floor,
                 float(self.get_parameter('lidar_reassociation_max_distance_m').value),
-                float(self.get_parameter('camera_label_gate_m').value)
+            )
+            maximum_residual = min(
+                reassoc_cap,
+                reassoc_floor
                 + elapsed * float(self.get_parameter('maximum_person_speed_mps').value),
             )
+            if (
+                predicted is None
+                and self._target_mode == FollowPerson.Goal.VISIBLE_PERSON
+            ):
+                anchor = getattr(self, '_recovery_last_position', None)
+                if anchor is None:
+                    last_pose = getattr(self, '_last_target_pose', None)
+                    if last_pose is not None and last_pose.header.frame_id:
+                        anchor = Point2D(
+                            last_pose.pose.position.x,
+                            last_pose.pose.position.y,
+                        )
+                if anchor is not None:
+                    fallback_reference = anchor
+                    fallback_ref_s = (
+                        reference_s
+                        if reference_s is not None
+                        else getattr(self, '_last_metric_target_s', None)
+                        or getattr(self, '_last_camera_seen_s', None)
+                    )
+                    fallback_elapsed = (
+                        max(0.0, stamp_s - fallback_ref_s)
+                        if fallback_ref_s is not None else 0.0
+                    )
+                    fallback_maximum_residual = min(
+                        4.0,
+                        reassoc_cap + fallback_elapsed * 1.0,
+                    )
         candidates = []
         poses = {}
         transforms = {}
@@ -1789,23 +1876,30 @@ class PersonFollowerNode(Node):
             poses[index] = pose
 
         selected = select_target_candidate(
-            candidates, predicted, preferred_track_id=preferred_id,
+            candidates,
+            predicted,
+            preferred_track_id=preferred_id,
             maximum_residual_m=maximum_residual,
+            fallback_reference=fallback_reference,
+            fallback_maximum_residual_m=fallback_maximum_residual,
         )
         if selected is None:
             self._pending_camera_identity = None
             return None
 
         if preferred_id and preferred_id != selected.observed_track_id:
-            pending = self._pending_camera_identity
-            if pending is None or pending[0] != selected.observed_track_id:
-                self._pending_camera_identity = (selected.observed_track_id, stamp_s)
-                return None
-            if stamp_s <= pending[1]:
-                return None
-            if not self._observation_is_current(round(pending[1] * 1e9), stamp_s):
-                self._pending_camera_identity = (selected.observed_track_id, stamp_s)
-                return None
+            # Confirm across 2 consecutive frames only when multiple people are
+            # visible; an unambiguous sole person transitions immediately.
+            if len(candidates) > 1:
+                pending = self._pending_camera_identity
+                if pending is None or pending[0] != selected.observed_track_id:
+                    self._pending_camera_identity = (selected.observed_track_id, stamp_s)
+                    return None
+                if stamp_s <= pending[1]:
+                    return None
+                if not self._observation_is_current(round(pending[1] * 1e9), stamp_s):
+                    self._pending_camera_identity = (selected.observed_track_id, stamp_s)
+                    return None
             self.get_logger().info(
                 f'Confirmed detector track transition {preferred_id} -> '
                 f'{selected.observed_track_id or "unknown"}'

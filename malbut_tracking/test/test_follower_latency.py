@@ -41,14 +41,16 @@ def test_blank_map_state_only_resets_tracks_when_map_source_changes():
 def _follower():
     parameters = {
         'minimum_confidence': 0.2,
-        'acquisition_minimum_confidence': 0.5,
+        'acquisition_minimum_confidence': 0.45,
         'camera_label_gate_m': 0.4,
         'camera_negative_evidence_frames': 2,
+        'camera_reassociation_gate_m': 0.85,
         'maximum_person_speed_mps': 2.0,
         'lidar_reassociation_max_distance_m': 1.5,
         'prediction_horizon_s': 0.4,
         'observation_loss_debounce_s': 0.75,
         'visible_target_forget_s': 3.0,
+        'bearing_unknown_hold_s': 1.0,
         'sensor_transform_queue_timeout_s': 0.30,
         'camera_lidar_fusion_freshness_s': 0.40,
         'camera_lidar_extent_padding_m': 0.15,
@@ -679,6 +681,103 @@ def test_confirmed_camera_return_discards_the_previous_absence_countdown():
     assert follower._state == FollowState.TRACKING
     assert follower._detector_track_id == '0'
     assert follower._loss_timer.timer_period_ns == pytest.approx(550_000_000, abs=2)
+
+
+def test_recovery_reacquires_sole_person_with_new_id_immediately_and_guards_crowds():
+    """Recovery must not ignore a reappearing person with a fresh ByteTrack ID."""
+    follower = _receiving_follower()
+    follower.get_logger = Mock()
+    follower._record_camera_miss = Mock()
+    follower._state = FollowState.RECOVERING
+    follower._detector_track_id = 'old'
+    follower._recovery_last_position = Point2D(1.2, 0.0)
+    follower._last_metric_target_s = 18.0
+    follower._now_seconds.return_value = 20.0
+
+    # Sole person near the last-seen pose transitions immediately on frame 1.
+    sole = _map_detection_at(19.95)
+    sole.detections[0].id = 'new'
+    sole.detections[0].bbox.center.position.x = 1.4
+    PersonFollowerNode._on_detections(follower, sole)
+    assert follower._state == FollowState.TRACKING
+    assert follower._detector_track_id == 'new'
+
+    # In a multi-person frame, an ID switch still requires 2 consecutive frames.
+    follower._state = FollowState.RECOVERING
+    follower._detector_track_id = 'old'
+    follower._pending_camera_identity = None
+    crowd1 = _detections(count=2, stamp_s=20)
+    crowd1.header.frame_id = 'map'
+    crowd1.detections[0].id = 'c1'
+    crowd1.detections[0].bbox.center.position.x = 1.3
+    crowd1.detections[1].id = 'c2'
+    crowd1.detections[1].bbox.center.position.x = 3.5
+    follower._now_seconds.return_value = 20.1
+    PersonFollowerNode._on_detections(follower, crowd1)
+    assert follower._state == FollowState.RECOVERING
+    assert follower._detector_track_id == 'old'
+    assert follower._pending_camera_identity == ('c1', 20.0)
+
+    crowd2 = _detections(count=2, stamp_s=20)
+    crowd2.header.frame_id = 'map'
+    crowd2.header.stamp.nanosec = 100_000_000
+    crowd2.detections[0].id = 'c1'
+    crowd2.detections[0].bbox.center.position.x = 1.35
+    crowd2.detections[1].id = 'c2'
+    crowd2.detections[1].bbox.center.position.x = 3.5
+    follower._now_seconds.return_value = 20.2
+    PersonFollowerNode._on_detections(follower, crowd2)
+    assert follower._state == FollowState.TRACKING
+    assert follower._detector_track_id == 'c1'
+
+
+def test_bearing_unknown_hold_coasts_for_non_approaching_person_and_blocks_approaching():
+    """Hold active forward navigation for up to 1.0 s unless person closes fast."""
+    from malbut_tracking.navigation import MotionMode
+
+    def _run_bearing(velocity_x: float, target_x: float):
+        follower = _receiving_follower()
+        follower._accept_camera_bearing = MethodType(
+            PersonFollowerNode._accept_camera_bearing, follower,
+        )
+        follower._reset_tracking_plan_cadence = Mock()
+        follower._cancel_tracking_retry = Mock()
+        follower._record_observed_bearing = Mock()
+        follower._align_with_target = Mock()
+        follower._nav2.mode = MotionMode.NAVIGATE
+        follower._settings = SimpleNamespace(
+            desired_distance_m=0.60,
+            distance_tolerance_m=0.20,
+            observation_loss_debounce_s=0.75,
+        )
+        pose = PoseStamped()
+        pose.header.frame_id = 'map'
+        pose.pose.position.x = target_x
+        follower._last_target_pose = pose
+        follower._last_motion_source_stamp_ns = 19_500_000_000
+        follower._last_metric_target_s = 19.5
+        follower._last_metric_camera_id = '0'
+        follower._detector_track_id = '0'
+        follower._camera_estimator.estimate = SimpleNamespace(
+            stamp_seconds=19.5, velocity=Point2D(velocity_x, 0.0),
+        )
+        follower._now_seconds.return_value = 20.0
+        message = _map_detection_at(20.0)
+        message.detections[0].bbox.center.position.x = 3.0
+        message.detections[0].results[0].pose.covariance[14] = float('inf')
+        follower._is_bearing_only.return_value = True
+        PersonFollowerNode._on_detections(follower, message)
+        return follower
+
+    # Static/receding person at 1.4 m with 0.5 s remaining on 1.0 s hold -> coast.
+    held = _run_bearing(velocity_x=0.0, target_x=1.4)
+    assert held._bearing_hold_until_s == pytest.approx(20.5)
+    held._align_with_target.assert_not_called()
+
+    # Fast approaching person (-1.5 m/s) at 1.4 m -> do not coast forward.
+    blocked = _run_bearing(velocity_x=-1.5, target_x=1.4)
+    assert blocked._bearing_hold_until_s is None
+    blocked._align_with_target.assert_called_once_with(0.0)
 
 
 def test_real_follower_uses_latest_only_sensor_subscriptions(monkeypatch):

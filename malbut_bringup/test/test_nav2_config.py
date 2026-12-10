@@ -104,10 +104,9 @@ def test_person_controller_has_its_own_heading_checker_without_new_speed_limits(
         **{key: value for key, value in path.items() if key not in shim_keys},
         'plugin': path['primary_controller'],
         'xy_goal_tolerance': 0.08,
-        'sim_time': 3.0,
     }
     assert controller['FollowPath']['sim_time'] == 1.5
-    assert controller['FollowPerson']['sim_time'] == 3.0
+    assert controller['FollowPerson']['sim_time'] == 1.5
     assert controller['person_follow_goal_checker'] == {
         **controller['general_goal_checker'], 'yaw_goal_tolerance': 0.35,
         'xy_goal_tolerance': 0.08,
