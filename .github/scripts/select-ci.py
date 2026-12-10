@@ -143,23 +143,41 @@ def selection(paths, full=False, base=None):
     owners = sorted(packages, key=lambda name: len(packages[name]['path']), reverse=True)
     selected = set()
     broad_interfaces = False
+    detector_runtime = False
     flags = dict(web=False, infra=False, ros=False, ros_full=False, homecam=False,
-                 assets=False, fall_python=False)
+                 assets=False, fall_python=False, ci_tools=False, lint=False)
     for path in paths:
         original_path = path
+        if path.endswith('.md'):
+            continue
+        file = Path(path)
+        flags['lint'] |= path.endswith('.py')
+        if path == 'pyproject.toml' or file.name == 'package.xml':
+            flags['ci_tools'] = True
+        if file.parent == Path('.github/scripts') and (
+                file.match('test-*.py') or file.name == 'test-detect-ci-modules.sh'):
+            # These files test CI itself; none build or run product code.
+            flags['ci_tools'] = True
+            continue
         if (path == '.github/workflows/ci.yml'
                 or path.startswith(('.github/scripts/', '.github/requirements/'))):
             full = True
-        if path.endswith('.md'):
-            continue
         if fall_python_only(path):
             flags['fall_python'] = True
             continue
         if path.startswith('malbut_web/'):
             flags['web'] = True
             flags['infra'] |= path.startswith('malbut_web/infra/')
-        if path.startswith('homecam_agent/'):
-            flags['homecam'] = True
+        homecam_path = path.removeprefix('malbut_test/')
+        if homecam_path.startswith('homecam_agent/'):
+            if homecam_path.endswith('.py') and homecam_path.startswith((
+                'homecam_agent/homecam_detector/homecam_detector/',
+                'homecam_agent/homecam_detector/test/',
+            )):
+                detector_runtime |= homecam_path.startswith(
+                    'homecam_agent/homecam_detector/homecam_detector/')
+            else:
+                flags['homecam'] = True
         if path in SIMULATION_BRIDGES:
             selected.add('malbut_gazebo')
         if (path.startswith(('malbut_gazebo/models/', 'malbut_gazebo/worlds/'))
@@ -201,8 +219,14 @@ def selection(paths, full=False, base=None):
             if path.startswith('malbut_') and path.endswith('package.xml'):
                 full = True  # Removing/moving a package can break old dependents.
     if full:
-        flags.update(web=True, infra=True, homecam=True, assets=True, fall_python=True)
+        flags.update(web=True, infra=True, homecam=True, assets=True, fall_python=True,
+                     ci_tools=True)
         selected.update(packages)
+    flags['lint'] |= flags['ci_tools']
+    # The dedicated Homecam job already builds/tests the detector and its
+    # downstream evaluations. Otherwise use ROS + offline evaluation, no KVS.
+    if not flags['homecam'] and detector_runtime:
+        flags['fall_python'] = True
     consumers = selected.intersection({'malbut_interfaces', 'yolo_msgs'})
     if not full and not broad_interfaces:
         consumers.discard('malbut_interfaces')
@@ -216,6 +240,8 @@ def selection(paths, full=False, base=None):
     if 'yolo_ros' in selected:
         selected.add('malbut_yolo')  # Not upstream model-download tests.
     build = set(selected)
+    if flags['homecam'] and not full:
+        build.discard('homecam_detector')  # Re-added below if another ROS owner needs it.
     if 'malbut_agent_server' in selected:
         build.add('malbut_stt')  # Existing Agent ROS communication-test fixture.
     while True:
@@ -228,7 +254,9 @@ def selection(paths, full=False, base=None):
     flags['ros'] = bool(build)
     flags['ros_full'] = 'malbut_gazebo' in build
     tests = sorted(name for name in selected
-                   if name.startswith('malbut_') and name != 'malbut_agent_server'
+                   if (name.startswith('malbut_') or
+                       (name == 'homecam_detector' and not flags['homecam']))
+                   and name != 'malbut_agent_server'
                    and (ROOT / packages[name]['path'] / 'test').is_dir())
     result = {name: str(value).lower() for name, value in flags.items()}
     result['agent'] = str('malbut_agent_server' in selected).lower()
