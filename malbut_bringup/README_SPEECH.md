@@ -251,7 +251,7 @@ ros2 launch malbut_bringup bringup.launch.py \
 | `stt_model_path`, `stt_library_path` | 위 환경 변수 또는 기본 캐시 경로 |
 | `speech_input_device` | `0`; XFM 마이크, 웹 동시 실행 시 공유 입력. 다른 값은 sounddevice 장치 번호 |
 | `speech_output_device` | `-1`; TTS와 호출 성공음이 함께 사용하는 시스템 기본 출력 |
-| `stt_cpp_threads` | `6` CPU 보조 스레드 |
+| `stt_cpp_threads` | `2` CPU 보조 스레드 |
 | `speech_input_has_aec` | `false`; 검증된 에코 제거 입력일 때만 `true` |
 | `speech_agent_provider` | `openai`; TTS는 별도 설정이며 기본은 로컬 Piper KSS |
 | `speech_preflight_timeout_s` | `120.0`; 실제 STT 시작 제한시간. 단독 점검에도 사용하며 재시도 대기 포함 |

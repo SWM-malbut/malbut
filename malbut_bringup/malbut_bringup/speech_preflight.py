@@ -188,7 +188,7 @@ def main(argv=None):
     parser.add_argument('--stt-library-path', default='')
     parser.add_argument('--input-device', type=int, default=0)
     parser.add_argument('--output-device', type=int, default=-1)
-    parser.add_argument('--cpp-threads', type=int, default=6)
+    parser.add_argument('--cpp-threads', type=int, default=2)
     parser.add_argument('--tts-config', default='')
     parser.add_argument('--agent-provider', choices=('openai', 'mock'), default='openai')
     mode = parser.add_mutually_exclusive_group()
