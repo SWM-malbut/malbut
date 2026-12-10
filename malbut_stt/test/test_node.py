@@ -964,7 +964,7 @@ def test_cpp_backend_shares_one_native_model_and_closes_after_pipeline(cpp_runti
     assert main() == 0
     assert runtime.calls['cpp_stt'] == [(runtime.cpp_model, runtime.cpp_library)]
     assert runtime.calls['cpp_stt_options'] == {
-        'use_gpu': True, 'n_threads': 6, 'decode_timeout_s': 30.0}
+        'use_gpu': True, 'n_threads': 2, 'decode_timeout_s': 30.0}
     assert not {'local_stt', 'wake'} & runtime.calls.keys()
     assert runtime.calls['wake_shared'] is runtime.pipeline_args['transcriber']
     assert runtime.pipeline_args['wake'].model is runtime.pipeline_args['transcriber'].model
@@ -975,10 +975,10 @@ def test_cpp_backend_shares_one_native_model_and_closes_after_pipeline(cpp_runti
 
 def test_cpp_backend_forwards_explicit_options_without_cpu_compute_type(cpp_runtime):
     cpp_runtime.parameters.update(
-        cpp_use_gpu=False, cpp_threads=2, compute_type='float16', stt_decode_timeout_s=12.5)
+        cpp_use_gpu=False, cpp_threads=4, compute_type='float16', stt_decode_timeout_s=12.5)
     assert main() == 0
     assert cpp_runtime.calls['cpp_stt_options'] == {
-        'use_gpu': False, 'n_threads': 2, 'decode_timeout_s': 12.5}
+        'use_gpu': False, 'n_threads': 4, 'decode_timeout_s': 12.5}
     assert cpp_runtime.closed == ['pipeline', 'cpp', 'node', 'ros']
 
 
