@@ -46,13 +46,40 @@ def test_tentative_track_requires_multiple_hits():
 
 
 def test_low_confidence_cannot_confirm_an_unestablished_track():
-    """Weak evidence may only continue a confirmed, currently observed track."""
+    """Weak evidence may only continue a confirmed track across brief misses."""
     tracker = ByteTrackTracker(min_confirmed_hits=2)
     assert tracker.update([_detection(10.0, 0.9)]) == []
     assert tracker.update([_detection(11.0, 0.3)]) == []
     confirmed = tracker.update([_detection(11.0, 0.9)])
     assert len(confirmed) == 1
     assert tracker.update([_detection(12.0, 0.3)])[0].track_id == confirmed[0].track_id
+
+
+def test_low_confidence_recovers_confirmed_track_after_brief_miss_only():
+    """Confirmed tracks survive 1-2 missed frames with weak boxes, not 3+."""
+    tracker = ByteTrackTracker(
+        high_threshold=0.45,
+        low_threshold=0.15,
+        match_iou_threshold=0.3,
+        max_missed_frames=5,
+        min_confirmed_hits=2,
+    )
+    assert tracker.update([_detection(10.0, 0.9)]) == []
+    confirmed = tracker.update([_detection(10.0, 0.9)])
+    assert len(confirmed) == 1
+    track_id = confirmed[0].track_id
+
+    # Two missed frames followed by a low-confidence detection keep the track.
+    assert tracker.update([]) == []
+    assert tracker.update([]) == []
+    recovered = tracker.update([_detection(10.0, 0.30)])
+    assert len(recovered) == 1 and recovered[0].track_id == track_id
+
+    # Three consecutive misses disallow weak resurrection.
+    assert tracker.update([]) == []
+    assert tracker.update([]) == []
+    assert tracker.update([]) == []
+    assert tracker.update([_detection(10.0, 0.30)]) == []
 
 
 def test_expired_track_is_not_reused():

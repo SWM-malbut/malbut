@@ -75,14 +75,43 @@ def select_target_candidate(
     *,
     preferred_track_id: str = '',
     maximum_residual_m: float = math.inf,
+    fallback_reference: Point2D | None = None,
+    fallback_maximum_residual_m: float = math.inf,
 ) -> TargetCandidate | None:
-    """Prefer a consistent existing ID; do not guess between replacements."""
+    """Prefer a consistent existing ID; allow safe reacquisition near last pose."""
     if not candidates:
         return None
     if predicted_position is None:
         if preferred_track_id:
-            return next((candidate for candidate in candidates
-                         if candidate.observed_track_id == preferred_track_id), None)
+            matched = next(
+                (candidate for candidate in candidates
+                 if candidate.observed_track_id == preferred_track_id),
+                None,
+            )
+            if matched is not None or fallback_reference is None:
+                return matched
+            nearby = [
+                (candidate.residual(fallback_reference), candidate)
+                for candidate in candidates
+            ]
+            nearby = [
+                (residual, candidate) for residual, candidate in nearby
+                if math.isfinite(residual)
+                and residual <= fallback_maximum_residual_m
+            ]
+            if not nearby:
+                return None
+            if len(candidates) == 1:
+                return nearby[0][1]
+            metric = [
+                item for item in nearby if item[1].ray_origin is None
+            ]
+            if not metric:
+                return None
+            return min(
+                metric,
+                key=lambda item: (item[0], -item[1].confidence, item[1].source_index),
+            )[1]
         return max(candidates, key=lambda candidate: candidate.confidence)
 
     nearby = [
@@ -96,7 +125,10 @@ def select_target_candidate(
         for _, candidate in nearby:
             if candidate.observed_track_id == preferred_track_id:
                 return candidate
-        # A bearing by itself cannot prove a new detector ID is the same person.
-        if len(nearby) != 1 or nearby[0][1].ray_origin is not None:
+        # In a crowd, require an unambiguous metric match; when a sole visible
+        # person is in frame, allow their bearing ray to bridge brief depth loss.
+        if len(nearby) != 1 or (
+            nearby[0][1].ray_origin is not None and len(candidates) != 1
+        ):
             return None
     return min(nearby, key=lambda item: (item[0], -item[1].confidence, item[1].source_index))[1]
