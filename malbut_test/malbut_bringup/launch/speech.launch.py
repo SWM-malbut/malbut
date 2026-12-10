@@ -201,7 +201,7 @@ def generate_launch_description():
     """Expose robot speech settings without starting navigation or missions."""
     defaults = {
         'stt_model_path': '', 'stt_library_path': '',
-        'input_device': '0', 'output_device': '-1', 'cpp_threads': '6',
+        'input_device': '0', 'output_device': '-1', 'cpp_threads': '2',
         'input_has_aec': 'false', 'agent_provider': 'openai',
         'agent_user_id': 'speech-development-user',
         'agent_conversation_db': '~/.local/state/malbut/speech-dialogue.sqlite3',

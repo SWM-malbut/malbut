@@ -105,7 +105,7 @@ def defaults():
             'MALBUT_STT_LIBRARY_PATH', str(stt_build / 'bin/libmalbut_whisper.so')),
         'speech_input_device': '0',
         'speech_output_device': '-1',
-        'stt_cpp_threads': '6',
+        'stt_cpp_threads': '2',
         'speech_input_has_aec': 'false',
         'speech_agent_provider': 'openai',
         'speech_agent_user_id': 'speech-development-user',

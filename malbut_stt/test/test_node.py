@@ -623,7 +623,7 @@ def test_local_entrypoint_wires_continuous_pipeline_and_ros_callbacks(runtime, t
     assert defaults['backend'] == 'faster_whisper'
     assert defaults['stt_library_path'] == ''
     assert defaults['cpp_use_gpu'] is True
-    assert defaults['cpp_threads'] == 6
+    assert defaults['cpp_threads'] == 2
     assert defaults['endpoint_predecode_s'] == 0.4
     assert defaults['turn_detection'] == 'adaptive'
     assert defaults['endpoint_min_silence_s'] == .8
