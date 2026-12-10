@@ -257,5 +257,10 @@ def test_deployment_wiring_only():
     launch = (deployment / 'malbut_bringup/launch/bringup.launch.py').read_text()
     assert "'resource_monitor', default_value='true'" in launch
     assert "'resource_topic_mode', default_value='light'" in launch
-    assert "return record_first(startup, value('resource_log_root'), value('resource_topic_mode'))" in launch
+    assert "'resource_interval_s', default_value='5.0'" in launch
+    assert (
+        "return record_first(\n"
+        "            startup, value('resource_log_root'), value('resource_topic_mode'),\n"
+        "            interval=value('resource_interval_s'))"
+    ) in launch
     assert '"$robot_source_dir/malbut_resource_monitor"' in (deployment / 'build.sh').read_text()

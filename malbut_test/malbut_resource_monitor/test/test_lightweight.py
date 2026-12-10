@@ -130,9 +130,14 @@ def test_launch_passes_light_default_and_full_opt_in(mode):
     from launch_ros.actions import Node
     from malbut_resource_monitor.launch_support import record_first
 
-    actions = record_first([], '/tmp/resource-test', **({'topic_mode': mode} if mode else {}))
+    actions = record_first(
+        [], '/tmp/resource-test',
+        **({'topic_mode': mode} if mode else {}),
+        interval='5.0',
+    )
     recorder, = [item for item in actions if isinstance(item, Node)]
     context = LaunchContext()
     context.extend_locals({'ros_specific_arguments': {'name': '__node:=resource_recorder'}})
     args = [perform_substitutions(context, part) for part in recorder.cmd[1:]]
     assert args[args.index('--topic-mode') + 1] == (mode or 'light')
+    assert args[args.index('--interval') + 1] == '5.0'

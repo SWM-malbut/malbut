@@ -200,6 +200,53 @@ class LatestScene:
         }, TurnImage(jpeg, allowed)
 
 
+def _decode_ros_image_rgb(message):
+    """Convert a ROS sensor_msgs/Image into a PIL RGB Image without cv_bridge/cv2."""
+    import numpy as np
+    from PIL import Image
+
+    height = int(message.height)
+    width = int(message.width)
+    if height <= 0 or width <= 0:
+        raise ValueError('invalid image dimensions')
+    encoding = str(getattr(message, 'encoding', '') or '').strip().lower()
+    data = message.data
+    try:
+        raw = np.frombuffer(data, dtype=np.uint8)
+    except TypeError:
+        raw = np.asarray(data, dtype=np.uint8)
+    step = int(getattr(message, 'step', 0) or 0)
+
+    def rows(channels: int, itemsize: int = 1) -> np.ndarray:
+        min_step = width * channels * itemsize
+        row_bytes = step or min_step
+        if row_bytes < min_step or raw.size < height * row_bytes:
+            raise ValueError('truncated image buffer')
+        trimmed = raw[:height * row_bytes].reshape(height, row_bytes)[:, :min_step]
+        if itemsize == 1:
+            if channels == 1:
+                return trimmed.reshape(height, width)
+            return trimmed.reshape(height, width, channels)
+        dtype = '>u2' if getattr(message, 'is_bigendian', 0) else '<u2'
+        array = np.ascontiguousarray(trimmed).view(dtype)
+        return array.reshape(height, width) if channels == 1 else array.reshape(height, width, channels)
+
+    if encoding in ('rgb8', '8uc3'):
+        return Image.fromarray(np.ascontiguousarray(rows(3)), mode='RGB')
+    if encoding == 'bgr8':
+        return Image.fromarray(np.ascontiguousarray(rows(3)[:, :, ::-1]), mode='RGB')
+    if encoding in ('rgba8', '8uc4'):
+        return Image.fromarray(np.ascontiguousarray(rows(4)[:, :, :3]), mode='RGB')
+    if encoding == 'bgra8':
+        return Image.fromarray(np.ascontiguousarray(rows(4)[:, :, 2::-1]), mode='RGB')
+    if encoding in ('mono8', '8uc1'):
+        return Image.fromarray(np.ascontiguousarray(rows(1)), mode='L').convert('RGB')
+    if encoding in ('mono16', '16uc1'):
+        gray = np.ascontiguousarray((rows(1, itemsize=2) >> 8).astype(np.uint8))
+        return Image.fromarray(gray, mode='L').convert('RGB')
+    raise ValueError(f'unsupported image encoding: {encoding}')
+
+
 class RosSpeechScene:
     """Add subscriptions to the existing communication node, not another ROS node."""
 
@@ -264,19 +311,15 @@ class RosSpeechScene:
     @staticmethod
     def _warm_encoder():
         """Load codecs before receiving a frame with a two-second lifetime."""
-        from cv_bridge import CvBridge
+        import numpy as np
         from PIL import Image
 
-        CvBridge()
+        np.zeros((1, 1, 3), dtype=np.uint8)
         Image.new('RGB', (1, 1)).save(io.BytesIO(), format='JPEG')
 
     @staticmethod
     def _encode(message):
-        from cv_bridge import CvBridge
-        from PIL import Image
-
-        rgb = CvBridge().imgmsg_to_cv2(message, desired_encoding='rgb8')
-        image = Image.fromarray(rgb)
+        image = _decode_ros_image_rgb(message)
         image.thumbnail((640, 400))
         output = io.BytesIO()
         image.save(output, format='JPEG', quality=75)

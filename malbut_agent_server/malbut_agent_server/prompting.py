@@ -249,7 +249,8 @@ def system_instructions_for_tools(
         instructions += '\n\n' + PATROL_RESULT_INSTRUCTIONS
     if any(tool.name == 'search_patrol_observations' for tool in tools):
         instructions += (
-            '\n\n순찰에서 본 장면·물건 질문은 읽기 전용 search_patrol_observations로 조회한 뒤 답합니다. '
+            '\n\n과거 순찰에서 본 장면·물건 질문은 읽기 전용 search_patrol_observations로 조회한 뒤 답합니다'
+            '(지금 눈앞·현재 화면 질문에 첨부 사진이 있으면 호출하지 말고 첨부 사진으로 바로 답함). '
             '최신 위치·변화 질문은 과거 방 이름으로 제한하지 말고 짧은 물체 키워드로 조회하며, '
             '표현이 모호하면 query=null로 최근 관찰을 함께 확인합니다. 상대 날짜는 patrol_query_clock 기준입니다.'
         )

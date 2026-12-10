@@ -423,10 +423,24 @@ def apply_decision(sensor: Any, data: Any) -> None:
         )
         if (look.sighting_id is None) == (look.incident_id is None):
             raise ValueError('a look is about a sighting or an incident')
-        if len(sensor._looks) >= 32:
-            raise ValueError('too many looks')
         if not sensor._cloud_allowed():
             sensor._answer(look, 'guard', reason=sensor._guard_reason())
+        elif (len(sensor._looks) >= 32
+              or (look.what == 'filter'
+                  and sum(1 for item in sensor._looks if item.what == 'filter')
+                  >= max(4, sensor.policy.max_calls_per_minute)
+                  and sensor._rate_limited(sensor._now()))):
+            # Answer explicitly instead of silently raising or letting filter looks stall
+            # past LOOK_TIMEOUT_S behind max_calls_per_minute in crowded venues.
+            sensor._answer(look, 'failed', reason='cloud_rate_limited')
+        elif look.what != 'filter' and any(item.what == 'filter' for item in sensor._looks):
+            # Keep active-incident verification looks ahead of speculative crowd filters.
+            incident_looks = [item for item in sensor._looks if item.what != 'filter']
+            filter_looks = [item for item in sensor._looks if item.what == 'filter']
+            sensor._looks.clear()
+            sensor._looks.extend(incident_looks)
+            sensor._looks.append(look)
+            sensor._looks.extend(filter_looks)
         else:
             sensor._looks.append(look)
     elif action == 'record':

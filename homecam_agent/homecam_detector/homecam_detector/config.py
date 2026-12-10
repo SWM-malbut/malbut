@@ -41,6 +41,8 @@ class DetectorConfig:
     pose_track_max_gap_sec: float = 1.0
     pose_track_min_observations: int = 3
     pose_track_max_people: int = 32
+    pose_max_detections: int = 0
+    pose_min_box_size: float = 0.0
     fall_temporal_window_sec: float = 2.0
     fall_found_down_hold_sec: float = 0.6
     fall_max_frame_gap_sec: float = 0.5
@@ -141,6 +143,13 @@ def validate_config(config: DetectorConfig) -> List[str]:
     if (type(config.pose_track_max_people) is not int
             or not 1 <= config.pose_track_max_people <= 128):
         errors.append("pose_track_max_people must be an integer in [1, 128]")
+    if (type(config.pose_max_detections) is not int
+            or not 0 <= config.pose_max_detections <= 300):
+        errors.append("pose_max_detections must be an integer in [0, 300]")
+    if (isinstance(config.pose_min_box_size, bool)
+            or not math.isfinite(config.pose_min_box_size)
+            or not 0.0 <= config.pose_min_box_size < 1.0):
+        errors.append("pose_min_box_size must be in [0, 1)")
     for name in ("fall_temporal_window_sec", "fall_found_down_hold_sec", "fall_max_frame_gap_sec"):
         value = getattr(config, name)
         if not math.isfinite(value) or value <= 0:

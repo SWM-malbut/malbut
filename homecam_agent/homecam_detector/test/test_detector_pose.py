@@ -381,3 +381,34 @@ def test_fall_analysis_failure_does_not_stop_pose(node):
     assert payload["candidates"] == []
     assert multi_payload(node)["status"] == "ok"
     assert node._pose_present
+
+
+def test_dense_crowd_poses_json_stays_under_128kib_and_reuses_depth(node):
+    from homecam_detector.pose import COCO_KEYPOINT_NAMES, PoseKeypoint
+
+    keypoints = tuple(
+        PoseKeypoint(name, 0.25 + idx * 0.01, 0.35 + idx * 0.01, 0.9)
+        for idx, name in enumerate(COCO_KEYPOINT_NAMES)
+    )
+    crowd = tuple(
+        PersonPose(
+            0.9 - idx * 0.005,
+            (
+                (idx % 10) * 0.09 + 0.01,
+                (idx // 10) * 0.14 + 0.01,
+                (idx % 10) * 0.09 + 0.08,
+                (idx // 10) * 0.14 + 0.13,
+            ),
+            keypoints,
+            17,
+        )
+        for idx in range(60)
+    )
+    node._pose_estimator.estimate_all.return_value = crowd
+    node._on_image(camera_image(node))
+    raw = node._poses_publisher.publish.call_args.args[0].data
+    assert len(raw.encode("utf-8")) <= 120_000
+    parsed = json.loads(raw)
+    assert parsed["status"] == "ok"
+    # Legacy /homecam/person_pose reused the tracked depth evidence without an extra call.
+    assert node._depth_evidence.call_count == len(parsed["persons"])

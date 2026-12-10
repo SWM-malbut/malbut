@@ -110,6 +110,7 @@ class PersonLocalizerNode(Node):
         self._camera_info: Optional[CameraInfo] = None
         self._warning_times: Dict[str, int] = {}
         self._output_frame = self.get_parameter('output_frame').value
+        self._max_people_per_frame = self.get_parameter('max_people_per_frame').value
         self._tf_buffer = Buffer()
         self._tf_listener = (TransformListener(self._tf_buffer, self)
                              if self._output_frame else None)
@@ -238,6 +239,7 @@ class PersonLocalizerNode(Node):
             'projection_frame': '',
             'output_frame': '',
             'opencv_num_threads': 4,
+            'max_people_per_frame': 0,
             'depth_roi_scale': 0.45,
             'minimum_depth_m': 0.30,
             'maximum_depth_m': 3.0,
@@ -272,6 +274,8 @@ class PersonLocalizerNode(Node):
             if self.get_parameter(name).value < 1:
                 raise ValueError(f'{name} must be positive')
         minimum = self.get_parameter('minimum_depth_m').value
+        if self.get_parameter('max_people_per_frame').value < 0:
+            raise ValueError('max_people_per_frame must be nonnegative')
         maximum = self.get_parameter('maximum_depth_m').value
         if not all(math.isfinite(v) for v in (minimum, maximum)) or (
             minimum < 0.0 or maximum <= minimum
@@ -336,6 +340,12 @@ class PersonLocalizerNode(Node):
                 if detection.results
                 and detection.results[0].hypothesis.class_id == 'person'
             ]
+            limit = getattr(self, '_max_people_per_frame', 0)
+            if 0 < limit < len(people):
+                people.sort(key=lambda person: (
+                    -(person.bbox.width * person.bbox.height), -person.score,
+                ))
+                people = people[:limit]
             depth = (
                 np.asarray(self._bridge.imgmsg_to_cv2(
                     images.depth, desired_encoding='passthrough',

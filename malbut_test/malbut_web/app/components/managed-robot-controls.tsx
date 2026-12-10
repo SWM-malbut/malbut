@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { BLANK_MAP_ID, type RobotOperation } from "../robot-contract";
 import type { RobotSnapshot } from "./robot-map-panel";
 import { VoiceAgentPanel } from "./voice-agent-panel";
@@ -15,13 +15,14 @@ const LOCALIZATION_LABEL: Record<string, string> = {
 };
 
 /** The service UI adapts existing robot contracts; scheduling stays on the robot. */
-export function ManagedRobotControls({ snapshot, isOwner, busy, sendCommand, goal, deviceId }: {
+export function ManagedRobotControls({ snapshot, isOwner, busy, sendCommand, goal, deviceId, fallDetectionControl }: {
   snapshot: RobotSnapshot;
   isOwner: boolean;
   busy: boolean;
   sendCommand: SendCommand;
   goal: { x: number; y: number } | null;
   deviceId: string;
+  fallDetectionControl?: ReactNode;
 }) {
   const [mapName, setMapName] = useState("home");
   const [selectedMap, setSelectedMap] = useState("");
@@ -74,6 +75,7 @@ export function ManagedRobotControls({ snapshot, isOwner, busy, sendCommand, goa
         </button>
         <button className="is-secondary" disabled={disabled || stopped || runtime.state === "STOPPING"} onClick={() => void sendCommand("runtime_stop")}>Bringup 종료</button>
       </div>
+      {fallDetectionControl}
       <label>사용 지도
         <select value={selectedMap} onChange={(event) => setSelectedMap(event.target.value)}>
           <option value="">지도를 선택하세요</option>
@@ -115,8 +117,9 @@ export function ManagedRobotControls({ snapshot, isOwner, busy, sendCommand, goa
         </select>
       </label>
       <div className="robot-map-actions">
-        <button disabled={disabled || !navigationReady} onClick={() => void mission("patrol", { thoroughness })}>순찰 시작</button>
+        <button disabled={disabled || !navigationReady || localOnly || servers.patrol === false} onClick={() => void mission("patrol", { thoroughness })}>순찰 시작</button>
       </div>
+      {localOnly && <small>순찰은 저장 지도를 선택하면 사용할 수 있습니다.</small>}
       {goal && <>
         <p>선택 위치: {goal.x.toFixed(2)}, {goal.y.toFixed(2)}m</p>
         <div className="robot-map-actions">

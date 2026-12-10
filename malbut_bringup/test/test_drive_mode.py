@@ -220,6 +220,18 @@ def test_the_upload_offers_following_only_while_its_server_is_up():
             'available_modes'] == offered
 
 
+def test_on_demand_patrol_is_offered_even_before_status_arrives():
+    snapshot = PanelData().snapshot()
+    snapshot['runtime'].update(state='READY', mode='navigation', ready=True)
+    snapshot['patrol'] = None
+    snapshot['servers'] = {
+        'manager': True, 'autoslam': True, 'follow_person': True, 'patrol': True,
+    }
+    info = {'active': True, 'pose': {'x': 0, 'y': 0, 'yaw': 0}}
+    assert state_payload(snapshot, info, [])['driveMode']['detail'][
+        'available_modes'] == ['patrol', 'person_following']
+
+
 # ---------------------------------------------------------------- fall check stops a patrol
 
 from datetime import datetime, timezone  # noqa: E402

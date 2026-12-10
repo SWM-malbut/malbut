@@ -13,6 +13,7 @@ import time
 from uuid import uuid4
 
 from malbut_agent_server.application.cloud_fall_monitor import CloudFallMonitor
+from malbut_agent_server.application.fall_appearance import FallAppearance
 from malbut_agent_server.application.fall_flow_log import FallFlowLog
 from malbut_agent_server.application.fall_flow_sensor import FallFlowSensor
 from malbut_agent_server.application.fall_detector_input import (
@@ -96,6 +97,8 @@ def create_fall_node(settings, *, provider, journal, clock=time.monotonic,
             # for and writes their records. Off: the earlier check, unchanged.
             self.flow = bool(self.declare_parameter(
                 'flow_enabled', False, descriptor=ParameterDescriptor(read_only=True)).value)
+            reid_enabled = bool(self.declare_parameter(
+                'reid_enabled', True, descriptor=ParameterDescriptor(read_only=True)).value)
             buffer = FallFrameBuffer(retention_s=settings.retention_s,
                                      max_bytes=settings.buffer_bytes,
                                      max_frames=settings.buffer_frames)
@@ -106,7 +109,9 @@ def create_fall_node(settings, *, provider, journal, clock=time.monotonic,
                     device_id=settings.device_id, boot_id=str(uuid4()), policy=settings.policy,
                     buffer=buffer, provider=provider, journal=journal, clock=clock,
                     place_locator=self.place,
-                    flow_log=FallFlowLog(Path(settings.journal_path).parent / 'fall_flow_log'))
+                    flow_log=FallFlowLog(Path(settings.journal_path).parent / 'fall_flow_log'),
+                    appearance=FallAppearance(enabled=reid_enabled),
+                    async_appearance=True)
             else:
                 self.monitor = CloudFallMonitor(
                     device_id=settings.device_id, boot_id=str(uuid4()), policy=settings.policy,

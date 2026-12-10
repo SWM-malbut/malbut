@@ -5,7 +5,7 @@ import math
 import sys
 import threading
 import time
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
 from action_msgs.msg import GoalStatus, GoalStatusArray
 from cv_bridge import CvBridge, CvBridgeError
@@ -25,6 +25,42 @@ from .motion_gate import MotionGate
 from .pose import PersonPoseEstimator, PersonPoseGate
 from .pose_tracker import PersonPoseTracker, PoseTrackingResult
 
+_MAX_JSON_PAYLOAD_BYTES = 120_000
+
+
+def _encode_bounded_poses_json(payload: Dict[str, Any]) -> str:
+    """Serialize /homecam/person_poses compactly and stay below 128 KiB."""
+    encoded = json.dumps(
+        payload, ensure_ascii=True, allow_nan=False, separators=(",", ":"),
+    )
+    if len(encoded) <= _MAX_JSON_PAYLOAD_BYTES:
+        return encoded
+    # Keep payload below FallDetectorInput's 128 KiB rejection cap in dense crowds.
+    trimmed = dict(payload)
+    trimmed["unassigned"] = [
+        item for item in payload["unassigned"]
+        if item.get("reason") != "track_capacity"
+    ]
+    encoded = json.dumps(
+        trimmed, ensure_ascii=True, allow_nan=False, separators=(",", ":"),
+    )
+    if len(encoded) <= _MAX_JSON_PAYLOAD_BYTES:
+        return encoded
+    trimmed["unassigned"] = []
+    encoded = json.dumps(
+        trimmed, ensure_ascii=True, allow_nan=False, separators=(",", ":"),
+    )
+    if len(encoded) <= _MAX_JSON_PAYLOAD_BYTES:
+        return encoded
+    kept_persons = list(payload["persons"])
+    while kept_persons and len(encoded) > _MAX_JSON_PAYLOAD_BYTES:
+        kept_persons.pop()
+        trimmed["persons"] = kept_persons
+        encoded = json.dumps(
+            trimmed, ensure_ascii=True, allow_nan=False, separators=(",", ":"),
+        )
+    return encoded
+
 
 class HomecamDetectorNode(Node):
     """Publish fall pose candidates without any robot motion command."""
@@ -43,6 +79,7 @@ class HomecamDetectorNode(Node):
         self._depth_lock = threading.Lock()
         self._depth_log_lock = threading.Lock()
         self._depth_error_log_times: Dict[str, float] = {}
+        self._latest_depth_message = None
         self._latest_depth_image = None
         self._latest_depth_stamp_s: Optional[float] = None
         self._depth_intrinsics: Optional[CameraIntrinsics] = None
@@ -74,6 +111,8 @@ class HomecamDetectorNode(Node):
                 execution_provider=self._config.pose_execution_provider,
                 intra_op_num_threads=self._config.pose_intra_op_num_threads,
                 allow_spinning=self._config.pose_allow_spinning,
+                min_box_size=self._config.pose_min_box_size,
+                max_detections=self._config.pose_max_detections,
             )
             self.get_logger().info(
                 "Loaded independent YOLO pose ONNX model: "
@@ -206,6 +245,8 @@ class HomecamDetectorNode(Node):
         self.declare_parameter("pose_track_max_gap_sec", 1.0)
         self.declare_parameter("pose_track_min_observations", 3)
         self.declare_parameter("pose_track_max_people", 32)
+        self.declare_parameter("pose_max_detections", 0)
+        self.declare_parameter("pose_min_box_size", 0.0)
         self.declare_parameter("fall_temporal_window_sec", 2.0)
         self.declare_parameter("fall_found_down_hold_sec", 0.6)
         self.declare_parameter("fall_max_frame_gap_sec", 0.5)
@@ -267,6 +308,8 @@ class HomecamDetectorNode(Node):
                 "pose_track_min_observations"
             ).value,
             pose_track_max_people=self.get_parameter("pose_track_max_people").value,
+            pose_max_detections=self.get_parameter("pose_max_detections").value,
+            pose_min_box_size=float(self.get_parameter("pose_min_box_size").value),
             fall_temporal_window_sec=float(self.get_parameter("fall_temporal_window_sec").value),
             fall_found_down_hold_sec=float(self.get_parameter("fall_found_down_hold_sec").value),
             fall_max_frame_gap_sec=float(self.get_parameter("fall_max_frame_gap_sec").value),
@@ -340,25 +383,10 @@ class HomecamDetectorNode(Node):
     def _on_depth_image(self, message: Image) -> None:
         if not self._refresh_fall_control():
             return
-        try:
-            depth = self._bridge.imgmsg_to_cv2(
-                message,
-                desired_encoding="passthrough",
-            )
-        except CvBridgeError as error:
-            self._log_depth_error(
-                "conversion",
-                f"Cannot convert depth frame: {error}",
-            )
-            return
-        if getattr(depth, "ndim", 0) != 2:
-            self._log_depth_error(
-                "shape",
-                "Ignoring non-scalar Aurora depth frame",
-            )
-            return
+        # Defer cv_bridge conversion until the 5 Hz pose tick actually samples depth.
         with self._depth_lock:
-            self._latest_depth_image = depth.copy()
+            self._latest_depth_message = message
+            self._latest_depth_image = None
             self._latest_depth_stamp_s = self._stamp_seconds(message)
 
     def _on_depth_camera_info(self, message: CameraInfo) -> None:
@@ -385,8 +413,32 @@ class HomecamDetectorNode(Node):
             return {"usable": False, "reason": "depth_unavailable"}
         with self._depth_lock:
             depth = self._latest_depth_image
+            depth_message = getattr(self, "_latest_depth_message", None)
             depth_stamp_s = self._latest_depth_stamp_s
             intrinsics = self._depth_intrinsics
+        if depth is None and depth_message is not None:
+            try:
+                converted = self._bridge.imgmsg_to_cv2(
+                    depth_message,
+                    desired_encoding="passthrough",
+                )
+            except CvBridgeError as error:
+                self._log_depth_error(
+                    "conversion",
+                    f"Cannot convert depth frame: {error}",
+                )
+                return {"usable": False, "reason": "depth_unavailable"}
+            if getattr(converted, "ndim", 0) != 2:
+                self._log_depth_error(
+                    "shape",
+                    "Ignoring non-scalar Aurora depth frame",
+                )
+                return {"usable": False, "reason": "depth_unavailable"}
+            depth = converted
+            with self._depth_lock:
+                if self._latest_depth_message is depth_message:
+                    self._latest_depth_image = depth
+                    self._latest_depth_message = None
         if depth is None or depth_stamp_s is None or intrinsics is None:
             return {"usable": False, "reason": "depth_unavailable"}
         try:
@@ -480,7 +532,7 @@ class HomecamDetectorNode(Node):
                 status="inference_error", expired=expired,
             )
             return
-        self._publish_tracked_poses(result, image_message, expired=expired)
+        depth_by_pose = self._publish_tracked_poses(result, image_message, expired=expired)
         # Compatibility output only: same high threshold and strongest person.
         # New multi-person consumers MUST use /homecam/person_poses instead.
         pose = next((p for p in poses
@@ -490,7 +542,11 @@ class HomecamDetectorNode(Node):
                 self._publish_pose_absent()
             return
         payload = pose.as_dict()
-        payload["depthEvidence"] = self._depth_evidence(pose, image_message)
+        payload["depthEvidence"] = (
+            depth_by_pose[id(pose)]
+            if depth_by_pose is not None and id(pose) in depth_by_pose
+            else self._depth_evidence(pose, image_message)
+        )
         payload["captureStamp"] = {
             "sec": int(image_message.header.stamp.sec),
             "nanosec": int(image_message.header.stamp.nanosec),
@@ -507,9 +563,15 @@ class HomecamDetectorNode(Node):
 
     def _publish_tracked_poses(
         self, result: PoseTrackingResult, image_message, *, status="ok", expired=()
-    ) -> None:
+    ) -> Dict[int, Dict[str, object]]:
         persons = []
+        depth_by_pose: Dict[int, Dict[str, object]] = {}
         for track in result.tracks:
+            if track.pose and image_message is not None:
+                evidence = self._depth_evidence(track.pose, image_message)
+                depth_by_pose[id(track.pose)] = evidence
+            else:
+                evidence = {"usable": False, "reason": "not_observed"}
             persons.append({
                 "trackId": track.track_id,
                 "state": track.state,
@@ -519,9 +581,7 @@ class HomecamDetectorNode(Node):
                 "consecutiveObservations": track.consecutive_observations,
                 "lastSeenAgeSec": track.last_seen_age_sec,
                 "pose": track.pose.as_dict() if track.pose else None,
-                "depthEvidence": (self._depth_evidence(track.pose, image_message)
-                                  if track.pose and image_message is not None
-                                  else {"usable": False, "reason": "not_observed"}),
+                "depthEvidence": evidence,
             })
         payload = {
             "schemaVersion": 1, "status": status,
@@ -535,9 +595,10 @@ class HomecamDetectorNode(Node):
             "expiredTrackIds": list(expired) + list(result.expired_track_ids),
         }
         message = String()
-        message.data = json.dumps(payload, ensure_ascii=True, allow_nan=False)
+        message.data = _encode_bounded_poses_json(payload)
         self._poses_publisher.publish(message)
         self._publish_fall_candidates(result, image_message, persons, status, expired)
+        return depth_by_pose
 
     def _publish_fall_candidates(self, result, image_message, persons, status, expired):
         if status != "ok" or image_message is None:
@@ -557,7 +618,9 @@ class HomecamDetectorNode(Node):
         payload["expiredTrackIds"] = list(expired) + list(result.expired_track_ids)
         payload["frameId"] = image_message.header.frame_id if image_message is not None else None
         message = String()
-        message.data = json.dumps(payload, ensure_ascii=True, allow_nan=False)
+        message.data = json.dumps(
+            payload, ensure_ascii=True, allow_nan=False, separators=(",", ":"),
+        )
         self._fall_candidates_publisher.publish(message)
 
     def _on_image(self, message: Image) -> None:

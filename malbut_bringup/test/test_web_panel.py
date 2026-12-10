@@ -441,6 +441,16 @@ def test_manager_does_not_make_missing_autoslam_executable():
     bridge.clients['manager'].send_goal_async.assert_not_called()
 
 
+def test_first_on_demand_autoslam_goes_to_manager_before_server_discovery():
+    bridge, _ = _bridge(manager_ready=True, autoslam_ready=False)
+    bridge.runtime_state = {'on_demand_modules': ['patrol', 'autoslam']}
+    request_id = bridge.submit(_command())
+    bridge._drain()
+    assert bridge.data.requests[request_id]['route'] == 'manager'
+    assert bridge.clients['manager'].send_goal_async.call_args.args[0].capability_id == 'autoslam'
+    bridge.clients['autoslam'].send_goal_async.assert_not_called()
+
+
 def test_startup_progress_appears_in_existing_runtime_message(monkeypatch):
     bridge, _ = _bridge(manager_ready=True)
     bridge.runtime = Mock()

@@ -90,6 +90,8 @@ class PersonPoseEstimator:
         execution_provider: str = 'cpu',
         intra_op_num_threads: int = 0,
         allow_spinning: bool = True,
+        min_box_size: float = 0.0,
+        max_detections: int = 0,
     ) -> None:
         """Load one fixed-shape end-to-end YOLO26 pose graph."""
         path = Path(model_path).expanduser()
@@ -124,10 +126,17 @@ class PersonPoseEstimator:
         if self._session is None:
             self._load_onnx(path, input_size, execution_provider,
                             intra_op_num_threads, allow_spinning)
+        if (isinstance(min_box_size, bool) or not math.isfinite(min_box_size)
+                or not 0.0 <= min_box_size < 1.0):
+            raise ValueError("min_box_size must be in [0, 1)")
+        if type(max_detections) is not int or not 0 <= max_detections <= 300:
+            raise ValueError("max_detections must be an integer in [0, 300]")
         self._confidence = confidence_threshold
         self._keypoint_threshold = keypoint_threshold
         self._input_size = input_size
         self._keep_aspect = keep_aspect
+        self._min_box_size = float(min_box_size)
+        self._max_detections = max_detections
 
     def _load_onnx(self, path, input_size, execution_provider,
                    intra_op_num_threads, allow_spinning) -> None:
@@ -234,6 +243,8 @@ class PersonPoseEstimator:
             keep = (np.isfinite(predictions).all(axis=1)
                     & (np.abs(classes - np.rint(classes)) <= 1e-6) & (np.rint(classes) == 0)
                     & (scores >= threshold) & (scores <= 1.0))
+        min_box_size = getattr(self, "_min_box_size", 0.0)
+        max_detections = getattr(self, "_max_detections", 0)
         poses = []
         for row in predictions[keep]:
             # Undo padding before normalizing against the original RGB image.
@@ -248,7 +259,9 @@ class PersonPoseEstimator:
             if getattr(self, "_keep_aspect", False):
                 adjusted[8::3][outside] = 0
             pose = self._parse_pose(adjusted)
-            if pose.box[0] < pose.box[2] and pose.box[1] < pose.box[3]:
+            width = pose.box[2] - pose.box[0]
+            height = pose.box[3] - pose.box[1]
+            if width > 0.0 and height > 0.0 and max(width, height) >= min_box_size:
                 poses.append(pose)
         poses.sort(key=lambda pose: (-pose.box_confidence, pose.box))
         # Low-score end-to-end outputs can contain near-identical duplicates.
@@ -257,6 +270,14 @@ class PersonPoseEstimator:
         for pose in poses:
             if not any(box_iou(pose.box, kept.box) >= 0.85 for kept in distinct):
                 distinct.append(pose)
+        if max_detections > 0 and len(distinct) > max_detections:
+            # In crowds, retain prominent foreground subjects (including wide lying bodies)
+            # instead of letting distant high-confidence passersby exhaust the cap.
+            distinct.sort(key=lambda p: (
+                -pose_prominence(p), -p.box_confidence, p.box,
+            ))
+            distinct = distinct[:max_detections]
+            distinct.sort(key=lambda p: (-p.box_confidence, p.box))
         return tuple(distinct)
 
     def _parse_pose(self, row: np.ndarray) -> PersonPose:
@@ -284,6 +305,12 @@ class PersonPoseEstimator:
                 for point in keypoints
             ),
         )
+
+
+def pose_prominence(pose: PersonPose) -> float:
+    """Rank foreground subjects above tiny distant crowd boxes."""
+    area = (pose.box[2] - pose.box[0]) * (pose.box[3] - pose.box[1])
+    return area * (0.5 + 0.5 * pose.box_confidence)
 
 
 def box_iou(left: Tuple[float, ...], right: Tuple[float, ...]) -> float:

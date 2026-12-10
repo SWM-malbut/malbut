@@ -724,39 +724,41 @@ class OllamaCloudFallProvider:
 
     async def analyze(self, request):
         self._check_blocked()
-        body = build_payload(request, model=self.model, box_format=self.box_format,
-                             live_rules=True)
+        body = await asyncio.to_thread(
+            build_payload, request, model=self.model, box_format=self.box_format,
+            live_rules=True,
+        )
         # Explicit cancellation boundary before starting a network operation.
         await asyncio.sleep(0)
         return parse_reply(await self._post(body), request, box_format=self.box_format)
 
     async def check_person(self, request):
         self._check_blocked()
-        body = build_person_check_payload(request, model=self.model)
+        body = await asyncio.to_thread(build_person_check_payload, request, model=self.model)
         await asyncio.sleep(0)
         return parse_person_check(await self._post(body))
 
     async def check_posture(self, request):
         self._check_blocked()
-        body = build_posture_check_payload(request, model=self.model)
+        body = await asyncio.to_thread(build_posture_check_payload, request, model=self.model)
         await asyncio.sleep(0)
         return parse_posture_check(await self._post(body), request)
 
     async def check_arrival(self, request):
         self._check_blocked()
-        body = build_arrival_check_payload(request, model=self.model)
+        body = await asyncio.to_thread(build_arrival_check_payload, request, model=self.model)
         await asyncio.sleep(0)
         return parse_arrival_check(await self._post(body))
 
     async def check_departure(self, request):
         self._check_blocked()
-        body = build_departure_check_payload(request, model=self.model)
+        body = await asyncio.to_thread(build_departure_check_payload, request, model=self.model)
         await asyncio.sleep(0)
         return parse_departure_check(await self._post(body))
 
     async def compare_person(self, request):
         self._check_blocked()
-        body = build_same_person_payload(request, model=self.model)
+        body = await asyncio.to_thread(build_same_person_payload, request, model=self.model)
         await asyncio.sleep(0)
         return parse_same_person(await self._post(body))
 

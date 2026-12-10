@@ -9,6 +9,7 @@ import ast
 from concurrent.futures import Future
 import json
 from pathlib import Path
+import runpy
 from threading import Lock
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -23,11 +24,13 @@ REPOSITORY = Path(__file__).resolve().parents[2]
 def runtime(request):
     source = REPOSITORY / request.param / 'malbut_bringup/runtime_control.py'
     tree = ast.parse(source.read_text())
+    on_demand = runpy.run_path(str(source.with_name('on_demand_modules.py')))
     constants = {'PROFILES', 'PROCESSING_GROUPS', 'SAVED_MAP_CAPABILITIES'}
     selected = [node for node in tree.body if (
         isinstance(node, ast.Assign) and any(
             isinstance(target, ast.Name) and target.id in constants for target in node.targets)
-        or isinstance(node, ast.FunctionDef) and node.name == 'required_groups'
+        or isinstance(node, ast.FunctionDef) and node.name in (
+            'required_groups', 'required_modules')
         or isinstance(node, ast.ClassDef) and node.name in (
             'ProcessingRejected', 'MotionPreparationPending', 'ResponseTimeout', 'RuntimeControl')
     )]
@@ -38,6 +41,9 @@ def runtime(request):
         'json': json, 'time': SimpleNamespace(monotonic=lambda: now[0]),
         'SetBool': SimpleNamespace(Request=SimpleNamespace),
         'ManageLifecycleNodes': lifecycle, 'String': SimpleNamespace,
+        'MODULE_FOR_CAPABILITY': on_demand['MODULE_FOR_CAPABILITY'],
+        'MODULE_PROCESSING_GROUP': on_demand['MODULE_PROCESSING_GROUP'],
+        'PROCESSING_GROUP_MODULE': on_demand['PROCESSING_GROUP_MODULE'],
     }
     exec(compile(ast.Module(body=selected, type_ignores=[]), str(source), 'exec'), namespace)
     node = object.__new__(namespace['RuntimeControl'])

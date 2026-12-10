@@ -488,16 +488,18 @@ Bringup의 `runtime_control`이 지도 제공자를 하나만 유지한다.
 - 지도 교체 실패는 READY로 바꾸지 않는다.
 - 기존 수동 복구에는 lifecycle 제어를 양보하고, 종료 후 실제 그룹 상태를 한 번 읽는다.
 - SLAM은 AutoSLAM Action이 소유한다. 종료를 확인한 뒤 기존 지도 제공자를 복원한다.
-- AutoSLAM·위치 보정의 지도·스캔·TF 연결은 유지하며, 계산만 Action 실행 중에 한다.
-  순찰·추적용 LiDAR 전처리의 TF도 입력 유휴 전환에 함께 해제한다.
-  위치 보정의 AMCL pose 수신·마지막 위치 저장은 계속 유지한다.
-- 유휴를 프로세스 종료나 장애 복구와 혼동하지 않는다. 이 기능은 자동 복구를 추가하지 않는다.
+- 웹 Bringup 또는 `on_demand_modules:=true`에서는 순찰·AutoSLAM 노드를 첫 미션 때
+  시작하고, 미션·지도 전환이 끝나고 유휴 시간이 지나면 종료한다. 추적은 Bringup에서
+  첫 YOLO 추론까지 준비하고, 미사용 시 입력만 끈다.
+- 위치 보정은 Action 중에만 스캔을 받고, AMCL pose 수신과 마지막 위치 저장은 유지한다.
+  추적용 LiDAR 전처리의 TF도 입력 유휴 전환에 함께 해제한다.
 
 ## 위치 보정
 
 위치 보정은 별도 패키지 [malbut_relocalization](../malbut_relocalization/README.md)의
-`/relocalize` Action(`malbut_interfaces/action/Relocalize`)이다. Bringup의 공통 실행기가 저장 지도를
-불러올 때 기존 위치 보정 Action을 `AUTO`로 요청한다. 결과는
+`/relocalize` Action(`malbut_interfaces/action/Relocalize`)이다. 웹에서 지도를 직접 선택할 때는
+위치 보정을 자동 요청하지 않는다. Bringup이 마지막 지도를 복원하고 `restore_pose`를 사용하면
+저장 위치 복원을 시도한다. 결과는
 `/malbut/localization/state`의 `message`와 웹의 **위치 추정** 줄에 나온다.
 
 1. 이 지도의 저장 위치(마지막 AMCL 위치, 없으면 AutoSLAM의 `.pose.yaml`)를

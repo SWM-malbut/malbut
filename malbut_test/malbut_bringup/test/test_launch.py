@@ -835,7 +835,8 @@ def test_upload_setup_failure_does_not_disable_detection(launch_module, fall_con
     context.environment.update(environment)
     actions = module._setup(context)
     assert {a.node_executable for a in actions if isinstance(a, Node)} == {
-        'malbut-fall-monitor', 'homecam_detector_node', 'agent_communication', 'fall_approach'}
+        'malbut-fall-monitor', 'homecam_detector_node', 'demo_overlay',
+        'agent_communication', 'fall_approach'}
     assert not any(isinstance(a, ExecuteProcess) and not isinstance(a, Node) for a in actions)
     assert any(isinstance(a, LogInfo) for a in actions)
 
@@ -1073,3 +1074,27 @@ def test_runtime_dependencies_do_not_pull_simulation_or_new_hardware_package():
     assert {'malbut_tracking', 'malbut_patrol', 'malbut_system_manager',
             'homecam_media_agent'} <= dependencies
     assert not {'malbut_gazebo', 'malbut_scenarios', 'malbut_hardware'} & dependencies
+
+
+def test_on_demand_modules_defer_optional_launches_to_runtime_control(launch_module):
+    import json
+
+    module = _load('bringup')
+    context = _context(module, on_demand_modules='true', speech='false', homecam='false',
+                       resource_monitor='false')
+    actions = module._setup(context)
+    includes = _included_modules(actions)
+    assert set(includes) == {'robot', 'manual', 'relocalization'}
+    assert includes['robot']['scheduled_patrol_enabled'] == 'true'
+    specs = json.loads(includes['robot']['on_demand_specs'])
+    assert set(specs) == {'tracking', 'patrol', 'autoslam'}
+    for name in ('tracking', 'patrol', 'autoslam'):
+        assert specs[name]['launch_file'].endswith(f'/launch/{name}.launch.py')
+        assert specs[name]['arguments']['use_sim_time'] == 'false'
+    observer, = _nodes(actions, 'wait_for_robot')
+    observed = _parameters(context, observer)
+    required_actions = observed['required_actions'].split(',')
+    assert '/navigate_to_pose' in required_actions
+    assert '/autoslam' not in required_actions
+    assert '/patrol' not in required_actions
+    assert '/follow_person' not in required_actions

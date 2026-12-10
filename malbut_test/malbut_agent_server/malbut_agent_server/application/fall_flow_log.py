@@ -30,27 +30,48 @@ class FallFlowLog:
         self.keep_days, self.max_day_bytes = keep_days, max_day_bytes
         self._wall_clock = wall_clock
         self._day = None
+        self._handle = None
+        self._size = 0
         self.failures = self.dropped = 0
+
+    def close(self):
+        if self._handle is not None:
+            try:
+                self._handle.close()
+            except OSError:
+                self.failures += 1
+            self._handle = None
+            self._day = None
 
     def write(self, direction, data):
         """``direction``: to_rules (VLM to the Agent) or from_rules (the Agent to the VLM)."""
         try:
             now = self._wall_clock()
+            line = json.dumps(dict(logged_at=round(now, 3), dir=direction, data=data),
+                              ensure_ascii=False, allow_nan=False, separators=(',', ':')) + '\n'
             day = time.strftime('%Y-%m-%d', time.localtime(now))
-            if day != self._day:
+            if day != self._day or self._handle is None:
+                self.close()
                 self.directory.mkdir(parents=True, exist_ok=True)
-                self._day = day
                 self._expire(now)
-            path = self.directory / f'{day}.jsonl'
-            if path.exists() and path.stat().st_size >= self.max_day_bytes:
+                path = self.directory / f'{day}.jsonl'
+                self._size = path.stat().st_size if path.exists() else 0
+                self._handle = open(path, 'a', encoding='utf-8', buffering=1)
+                self._day = day
+            if self._size >= self.max_day_bytes:
                 self.dropped += 1
                 return
-            line = json.dumps(dict(logged_at=round(now, 3), dir=direction, data=data),
-                              ensure_ascii=False, allow_nan=False, separators=(',', ':'))
-            with open(path, 'a', encoding='utf-8') as handle:
-                handle.write(line + '\n')
+            self._handle.write(line)
+            self._size += len(line.encode('utf-8'))
         except (OSError, TypeError, ValueError):
             self.failures += 1
+            if self._handle is not None:
+                try:
+                    self._handle.close()
+                except OSError:
+                    pass
+                self._handle = None
+                self._day = None
 
     def _expire(self, now):
         oldest = time.strftime('%Y-%m-%d', time.localtime(now - self.keep_days * 86400))

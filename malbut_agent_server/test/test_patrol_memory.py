@@ -583,3 +583,31 @@ def test_robot_configuration_reuses_managed_key_and_honors_disable(
         assert not runtime.patrol_query_tools
     finally:
         runtime.close()
+
+
+def test_answer_patrol_preserves_turn_image_on_speech_followup(evidence):
+    from malbut_agent_server.schemas import SpeechAgentRequest
+    from malbut_agent_server.speech_scene import TurnImage
+
+    store, worker, _, _ = evidence
+    worker.run_once()
+    runtime = build_orchestrator(Settings(database_path=':memory:'), http_server=False)
+    runtime.conversation_store.create('owner', 'img-conversation')
+    runtime.provider = QueryProvider(forbidden=False)
+    configure_patrol_queries(runtime, PatrolMemoryStore(store.directory, 'owner'))
+    turn_image = TurnImage(jpeg=b'\xff\xd8\xff\xd9', allowed=lambda: True)
+    request = SpeechAgentRequest(
+        request_id='img-query-1', user_id='owner', conversation_id='img-conversation',
+        turn_id='turn-1', utterance='지금 앞에 보이는 거랑 아까 본 거 알려줘',
+        robot_state=RobotState(camera_available=True),
+        available_tools=('search_patrol_observations',),
+        scene_context={'image': {'available': True}},
+        turn_image=turn_image,
+    )
+    try:
+        result = runtime.handle(request)
+        assert result.decision.type == 'message'
+        followup_request = runtime.provider.calls[1][0]
+        assert followup_request.turn_image is turn_image
+    finally:
+        runtime.close()

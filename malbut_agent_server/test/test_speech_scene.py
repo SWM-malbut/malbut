@@ -281,3 +281,64 @@ def test_prepare_text_turn_skips_camera_subscription_and_worker_routes_on_demand
         assert calls == ['text', 'visual']
     finally:
         worker.close()
+
+
+@pytest.mark.parametrize('encoding,data,step,expected_rgb', [
+    ('rgb8', bytes([10, 20, 30, 40, 50, 60]), 6, [(10, 20, 30), (40, 50, 60)]),
+    ('bgr8', bytes([30, 20, 10, 60, 50, 40]), 6, [(10, 20, 30), (40, 50, 60)]),
+    ('bgr8', bytes([30, 20, 10, 60, 50, 40, 255, 255]), 8, [(10, 20, 30), (40, 50, 60)]),
+    ('rgba8', bytes([10, 20, 30, 255, 40, 50, 60, 128]), 8, [(10, 20, 30), (40, 50, 60)]),
+    ('bgra8', bytes([30, 20, 10, 255, 60, 50, 40, 128]), 8, [(10, 20, 30), (40, 50, 60)]),
+    ('mono8', bytes([77, 155]), 2, [(77, 77, 77), (155, 155, 155)]),
+    ('mono16', bytes([0, 77, 0, 155]), 4, [(77, 77, 77), (155, 155, 155)]),
+])
+def test_ros_image_decoder_handles_common_encodings_and_padded_step(
+    encoding, data, step, expected_rgb,
+):
+    import io
+    import numpy as np
+    from PIL import Image
+    from malbut_agent_server.speech_scene import RosSpeechScene, _decode_ros_image_rgb
+
+    msg = SimpleNamespace(
+        height=1, width=2, encoding=encoding, step=step, is_bigendian=0, data=data,
+    )
+    decoded = _decode_ros_image_rgb(msg)
+    assert decoded.mode == 'RGB' and decoded.size == (2, 1)
+    assert [tuple(px) for px in np.asarray(decoded).reshape(-1, 3).tolist()] == expected_rgb
+
+    jpeg = RosSpeechScene._encode(msg)
+    assert jpeg.startswith(b'\xff\xd8') and jpeg.endswith(b'\xff\xd9')
+    with Image.open(io.BytesIO(jpeg)) as reopened:
+        assert reopened.size == (2, 1)
+
+
+def test_ros_communication_and_scene_encoder_do_not_import_cv2():
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    pkg_root = str(Path(__file__).resolve().parents[1])
+    script = """
+import sys
+from types import SimpleNamespace
+import malbut_agent_server.ros_communication
+from malbut_agent_server.speech_scene import RosSpeechScene
+
+RosSpeechScene._warm_encoder()
+jpeg = RosSpeechScene._encode(SimpleNamespace(
+    height=2, width=2, encoding='bgr8', step=6, is_bigendian=0,
+    data=bytes([10, 20, 30] * 4),
+))
+assert jpeg.startswith(b'\\xff\\xd8')
+assert 'cv2' not in sys.modules, 'cv2 must not be loaded by agent_communication'
+assert 'cv_bridge' not in sys.modules, 'cv_bridge must not be loaded by agent_communication'
+"""
+    env = dict(os.environ)
+    env['PYTHONPATH'] = pkg_root + (os.pathsep + env['PYTHONPATH'] if env.get('PYTHONPATH') else '')
+    result = subprocess.run(
+        [sys.executable, '-c', script],
+        capture_output=True, text=True, env=env, check=False,
+    )
+    assert result.returncode == 0, result.stderr + result.stdout
