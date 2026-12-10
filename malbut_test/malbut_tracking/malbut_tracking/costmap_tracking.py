@@ -399,6 +399,8 @@ class ObstacleTargetTracker:
         """Attach the camera person to a current, spatially consistent track."""
         if not label:
             raise ValueError('target label is required')
+        same_person = (label == self._selected_label
+                       and detector_track_id == self._selected_detector_id)
         self._selected_label = label
         self._selected_detector_id = detector_track_id
         selected = self._selected_track()
@@ -410,6 +412,12 @@ class ObstacleTargetTracker:
             <= self._camera_label_gate_m
         ]
         if not candidates:
+            # A missed scan is not evidence against the camera. Retain the
+            # existing ID (not a measurement) while the live prediction agrees.
+            if (same_person and selected is not None and selected.confirmed and selected.misses
+                    and distance(selected.snapshot().position, detected_position)
+                    <= self._camera_label_gate_m):
+                return None
             # A visible camera person is authoritative. Do not let a stale or
             # spatially inconsistent obstacle retain the semantic label and
             # drive LiDAR-only continuation.

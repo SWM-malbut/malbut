@@ -23,6 +23,7 @@ def _follower():
         'sensor_transform_queue_timeout_s': 0.30,
         'approach_prediction_horizon_s': 0.75,
         'camera_horizontal_fov_rad': 1.29,
+        'alignment_angle_tolerance_rad': 0.1,
         'approach_speed_threshold_mps': 0.10,
         'goal_initial_pullback_m': 0.0,
     }
@@ -467,6 +468,22 @@ def test_measured_lidar_target_at_the_side_or_back_turns_before_translation(monk
         node._request_tracking_path.assert_called_once()
     else:
         node._request_retreat.assert_called_once()
+
+
+@pytest.mark.parametrize('angle', [-80, -60, -45, 45, 60, 80])
+def test_lidar_turns_at_camera_edge_then_resumes_following(monkeypatch, angle):
+    node, _ = _cadence_follower(monkeypatch)
+    node._settings = FollowSettings(0.6, 0.2, 0.1, 0.75)
+    node._tracking_source = 'lidar'
+    side, yaw = math.copysign(1, angle), math.radians(angle)
+    robot, target = Point2D(0, 0), Point2D(math.cos(yaw), math.sin(yaw))
+    for heading, command in ((0, FollowCommand.ALIGN),
+                             (yaw - side * 0.61, FollowCommand.ALIGN),
+                             (yaw - side * 0.52, FollowCommand.NAVIGATE)):
+        node._robot_pose.return_value = (robot, heading)
+        node._apply_tracking_motion(robot, target, 20.0, source_stamp_ns=20_000_000_000)
+        assert node._last_motion_command == command
+    node._request_tracking_path.assert_called_once()
 
 
 def test_bearing_only_close_observation_stops_an_existing_retreat(monkeypatch):

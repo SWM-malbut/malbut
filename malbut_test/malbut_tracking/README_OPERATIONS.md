@@ -79,9 +79,12 @@ The explicit built-in blank map has no static geometry to subtract. When
 `/malbut/localization/state` reports `local_only: true`, the follower splits
 the gated track/cluster assignment into independent components before solving.
 All valid pairs remain eligible; the LiDAR input, association gates, and Nav2
-obstacle layers keep their existing behavior. LiDAR can continue an observed,
-camera-labeled track, but only a new camera observation can label a different
-track in blank-map mode. Nearby furniture is not evidence of a new person.
+obstacle layers keep their existing behavior. A fresh RGB-D position can label a
+confirmed LiDAR track even when the confirming scan arrives after the camera frame.
+A brief scan miss preserves the existing identity if its prediction still agrees
+with the same camera target; the prediction alone cannot command motion. During
+visible-person tracking a missing leg can hand off to one confirmed, co-moving leg.
+Nearby furniture is not evidence of a new person.
 While measurement-time TF is pending, the C++ node retains that scan and only
 the newest successor (at most two scans). This prevents continuously replacing
 the waiting scan before its TF arrives. The original stamps and 0.30 s TF
@@ -262,8 +265,10 @@ An active-only 0.2 s motion timer also rechecks alignment, hold and retreat
 using fresh robot TF and the original observation timestamp. It cannot extend
 sensor validity, restart an unchanged non-preemptible BackUp, or run while idle.
 Camera alignment retains the original 0.10 rad tolerance and occurs only inside
-the distance band. Far targets continue through native Nav2 navigation without
-an extra pre-translation Spin phase.
+the distance band. Far camera targets continue through native Nav2 navigation.
+If only LiDAR sees the target beyond the camera's horizontal field of view,
+the follower turns toward it before translating. It resumes translation just
+inside the field of view rather than switching commands at every edge crossing.
 The robot advances when the person is beyond the configured distance band and
 holds inside it. When the person approaches too closely, the follower asks
 Nav2's `BackUp` behavior to reverse straight along the robot's own axis at

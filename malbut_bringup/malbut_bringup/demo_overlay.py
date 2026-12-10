@@ -98,11 +98,12 @@ def object_boxes(message, *, max_objects=_MAX_OVERLAY_OBJECTS):
     return boxes
 
 
-def annotate(msg, people, suspects, objects=(), *, max_people=_MAX_OVERLAY_PEOPLE):
+def annotate(msg, people, suspects, objects=(), *, max_people=_MAX_OVERLAY_PEOPLE,
+             viewer_count=None):
     """Draw on a private image copy, preserving the camera encoding and timestamp."""
     cv2, np = _vision_libs()
     channels = {'bgr8': 3, 'rgb8': 3, 'rgba8': 4, 'bgra8': 4}.get(msg.encoding)
-    if not (people or objects) or not channels:
+    if (not people and not objects and viewer_count is None) or not channels:
         return msg
     w, h = msg.width, msg.height
     if not w or not h or msg.step < w*channels or len(msg.data) < h*msg.step:
@@ -110,6 +111,10 @@ def annotate(msg, people, suspects, objects=(), *, max_people=_MAX_OVERLAY_PEOPL
     pixels = np.ndarray((h, w, channels), np.uint8, buffer=msg.data,
                         strides=(msg.step, channels, 1)).copy()
     green = (62, 205, 156, 255) if msg.encoding.startswith('rgb') else (156, 205, 62, 255)
+    if viewer_count is not None:
+        # Display-only counts must not be sent as a negative fall assessment.
+        cv2.putText(pixels, f'Pose: {viewer_count}', (8, 22), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6, (247, 249, 250, 255), 2, cv2.LINE_8)
     for label, x1, y1, x2, y2 in objects:
         left, right = round(max(0, x1)), round(min(w-1, x2))
         top, bottom = round(max(0, y1)), round(min(h-1, y2))
@@ -142,10 +147,8 @@ def annotate(msg, people, suspects, objects=(), *, max_people=_MAX_OVERLAY_PEOPL
     return msg
 
 
-def main(args=None):
-    """Subscribe to camera data only while the local cloud bridge holds a viewer lease."""
-    import rclpy
-    from rclpy.executors import ExternalShutdownException
+def make_overlay():
+    """Create the viewer-scoped overlay without starting a ROS executor."""
     from rclpy.node import Node
     from rclpy.qos import qos_profile_sensor_data
     from sensor_msgs.msg import Image
@@ -175,8 +178,6 @@ def main(args=None):
             self.camera = None
             self.last_pose_at = -math.inf
             self.last_objects_at = -math.inf
-            self.last_status_at = -math.inf
-            self.last_status_payload = None
             self.timer = None
             self.create_timer(0.25, self._check)
 
@@ -221,7 +222,7 @@ def main(args=None):
             elif not self.inputs:
                 for kind, topic, callback in (
                         (String, '/homecam/person_poses', self._pose),
-                        (String, '/malbut/demo/person_poses', self._pose),
+                        (String, '/malbut/demo/person_poses', lambda m: self._pose(m, True)),
                         (String, '/homecam/fall_candidates', self._candidate),
                         (DetectionArray, '/yolo/detections', self._objects)):
                     self.inputs.append(self.create_subscription(
@@ -254,26 +255,29 @@ def main(args=None):
                 self.poses.clear()
                 self.candidates.clear()
                 self.last_frame = -math.inf
-            self.last_status_at = -math.inf
-            self.last_status_payload = None
+                self.last_status_at = -math.inf
+                self.last_status_payload = None
             if stamp-self.last_frame >= 1/10-0.003:
                 self.last_frame = stamp
                 self.frames.append((time.monotonic(), stamp, msg.header.frame_id, msg))
 
-        def _pose(self, msg):
+        def _pose(self, msg, viewer_only=False):
             if not self.inputs or time.monotonic() >= self.deadline:
                 return
             try:
                 data = json.loads(msg.data)
                 if data['status'] != 'ok':
-                    self.poses.clear()
-                    self.candidates.clear()
-                    self.last_pose_at = -math.inf
+                    self.poses = deque((p for p in self.poses if p[3] != viewer_only),
+                                       maxlen=self.poses.maxlen)
+                    if not viewer_only:
+                        self.candidates.clear()
+                    if not self.poses:
+                        self.last_pose_at = -math.inf
                     self._check()
                     return
                 capture = data['captureStamp']
                 stamp = capture['sec'] + capture['nanosec'] / 1_000_000_000.0
-                observation = (stamp, observed_people(data), data['frameId'])
+                observation = (stamp, observed_people(data), data['frameId'], viewer_only)
             except (ValueError, TypeError, KeyError, AttributeError):
                 return
             self.last_pose_at = time.monotonic()
@@ -305,25 +309,41 @@ def main(args=None):
             now = time.monotonic()
             if now >= self.deadline:
                 return
-            frame = None
-            while self.frames and now-self.frames[0][0] >= 0.4:
-                frame = self.frames.popleft()
-            if frame is None:
+            if not self.frames:
                 return
-            _, stamp, frame_id, msg = frame
+            received, stamp, frame_id, msg = self.frames[0]
+            if now - received < 0.4:
+                return
             observations = [p for p in self.poses if p[2] == frame_id]
-            people = aligned_people(observations, stamp)
+            # Wait for the matching *exposure*, not a late pose on a newer
+            # image. Bound live delay even if pose inference stops entirely.
+            if (observations and max(p[0] for p in observations) < stamp
+                    and now - received < 1.0):
+                return
+            self.frames.popleft()
+            pose = min(observations, key=lambda p: abs(p[0] - stamp), default=None)
+            viewer_only = pose is not None and pose[3]
+            # The detector resets IDs on mode changes; do not interpolate
+            # between viewer-only and fall-enabled observations.
+            people = aligned_people([p for p in observations if p[3] == viewer_only], stamp)
             nearest = min((c for c in self.candidates if c[2] == frame_id),
                           key=lambda c: abs(c[0]-stamp), default=None)
             suspects = nearest[1] if nearest and abs(nearest[0]-stamp) <= .2 else set()
             detected = min((o for o in self.objects if o[2] == frame_id),
                            key=lambda o: abs(o[0]-stamp), default=None)
             boxes = detected[1] if detected and abs(detected[0]-stamp) <= 0.15 else ()
-            self.output.publish(annotate(msg, people, suspects, boxes))
+            # Pose-only frames have no corresponding fall assessment. Never
+            # reuse a previous suspect or report them to the server as clear.
+            count = None
+            if viewer_only and (people or (not pose[1] and abs(pose[0] - stamp) <= .075)):
+                count = len(people)
+            self.output.publish(annotate(msg, people, set() if viewer_only else suspects, boxes,
+                                         viewer_count=count))
             # Report a clear only from a detector frame that has both observations.
             # Interpolation can be empty when two tracks do not overlap.
-            if nearest and abs(nearest[0]-stamp) <= .2:
-                observed = next((p[1] for p in observations if p[0] == nearest[0]), None)
+            if not viewer_only and nearest and abs(nearest[0]-stamp) <= .2:
+                observed = next((p[1] for p in observations
+                                 if not p[3] and p[0] == nearest[0]), None)
                 if observed is not None:
                     status = [len(observed), bool(nearest[1] & observed.keys())]
                     if (status != self.last_status_payload
@@ -332,8 +352,16 @@ def main(args=None):
                         self.last_status_at = now
                         self.status.publish(String(data=json.dumps(status)))
 
+    return Overlay()
+
+
+def main(args=None):
+    """Subscribe to camera data only while the local cloud bridge holds a viewer lease."""
+    import rclpy
+    from rclpy.executors import ExternalShutdownException
+
     rclpy.init(args=args)
-    node = Overlay()
+    node = make_overlay()
     try:
         rclpy.spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):
