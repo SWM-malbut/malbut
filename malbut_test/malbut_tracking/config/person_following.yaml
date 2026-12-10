@@ -31,7 +31,7 @@ person_follower:
     robot_frame: base_footprint
 
     minimum_confidence: 0.20  # Continue an already selected camera track.
-    acquisition_minimum_confidence: 0.50  # Matches the public detector floor.
+    acquisition_minimum_confidence: 0.45  # Matches ByteTrack high-score floor.
     # RGB-D supplies the authoritative visible-person identity and bearing.
     # After association, continuously observed LiDAR supplies metric planar
     # position without an unrelated camera-age cutoff.
@@ -49,6 +49,9 @@ person_follower:
     # RGB-D is authoritative while visible. A LiDAR obstacle receives its
     # label only when its centroid is tightly consistent with that map point.
     camera_label_gate_m: 0.40
+    # Spatial floor for matching a camera detection to the predicted person
+    # across brief depth jitter without relaxing LiDAR label association.
+    camera_reassociation_gate_m: 0.85
     # Camera supplies identity/bearing; LiDAR supplies planar range only when
     # the two observations remain within this bounded depth disagreement.
     camera_lidar_range_gate_m: 1.00
@@ -97,6 +100,9 @@ person_follower:
     # Nav2 plan is kept singly owned, and newer observations are
     # coalesced into one latest request when that plan completes.
     bearing_only_variance_threshold_m2: 1.0
+    # Hold an already-running forward Nav2 path briefly when depth drops to
+    # zero pixels on the same person, bounded by estimated approach clearance.
+    bearing_unknown_hold_s: 1.0
 
     # The planner retains the live global grid and local DWB collision checks.
     # The route is cut at the standoff. After a "no path" result the goal steps this far
@@ -118,8 +124,9 @@ person_follower:
     # Once acquired, explicit client cancellation is the only normal stop.
     observation_loss_debounce_s: 0.75
     # Time without an observation or a valid prediction before a visible-person goal
-    # waits for a new person. Registered goals keep searching their own ID.
-    visible_target_forget_s: 3.0
+    # waits for a new person. Long enough to reach the last-seen waypoint and run
+    # the recovery search spin. Registered goals keep searching their own ID.
+    visible_target_forget_s: 12.0
     # The camera's 74-degree horizontal field of view has a roughly
     # 37-degree half-angle. Turn at least 40 degrees toward the exit side so
     # a stale map estimate cannot reduce reacquisition to a tiny correction.
@@ -133,7 +140,8 @@ person_follower:
     recovery_spin_allowance_s: 12.0
 
     # Bounded prediction supports identity association and display only.
-    prediction_horizon_s: 0.60
+    # Keep slightly above observation_loss_debounce_s to avoid a dead gap.
+    prediction_horizon_s: 0.80
     # Legacy override retained for compatibility; follower TF is non-blocking.
     transform_timeout_s: 0.10
     # ros_gz sensor messages can arrive just before their exact odom/TF

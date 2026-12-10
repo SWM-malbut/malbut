@@ -405,12 +405,13 @@ class ByteTrackTracker(PersonTracker):
             self._appearance_threshold,
             self._appearance_weight,
         )
-        # Weak detections may continue an established, still-observed track.
-        # They cannot confirm a tentative track or resurrect a missed one.
+        # Weak detections may continue an established track across brief misses
+        # (up to 2 frames), but cannot confirm a tentative track or resurrect a
+        # long-absent one.
         weak_eligible = [
             index for index in unmatched_tracks
             if self._tracks[index].hits >= self._min_confirmed_hits
-            and self._tracks[index].missed == 0
+            and self._tracks[index].missed <= 2
         ]
         low_matches, _, _ = _greedy_matches(
             self._tracks,
