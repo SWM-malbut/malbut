@@ -111,7 +111,11 @@ def build_launch_argv(spec):
     """Build a fixed, shell-free ros2 launch command for one module spec."""
     return [
         'ros2', 'launch', spec['launch_file'],
-        *(f'{key}:={value}' for key, value in spec['arguments'].items()),
+        *(
+            f'{key}:={value}'
+            for key, value in spec['arguments'].items()
+            if value != ''
+        ),
     ]
 
 
