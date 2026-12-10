@@ -831,7 +831,8 @@ class CloudSync:
             maps=[{'id': item['id'], 'name': item['name']} for item in self.maps[:64]],
             cloud={'interval_s': self.interval, 'pending_receipts': len(self.pending),
                    'last_warning': self.last_warning})
-        return json.loads(json.dumps(_sanitize_json_value(diagnostics), allow_nan=False, default=str))
+        return json.loads(json.dumps(
+            _sanitize_json_value(diagnostics), allow_nan=False, default=str))
 
     def _zone_escape(self, runtime, floor, blocked, pose):
         """
