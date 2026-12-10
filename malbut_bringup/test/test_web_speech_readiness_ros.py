@@ -11,7 +11,7 @@ from malbut_bringup.web_panel import PanelData, RosBridge
 
 
 def test_cloud_entrypoint_does_not_subscribe_to_lan_video(monkeypatch, tmp_path):
-    """Cloud needs no pixels; the LAN panel still receives both live streams."""
+    """Cloud gets no pixels; a LAN preview request enables the debug stream."""
     rclpy = pytest.importorskip('rclpy')
     pytest.importorskip('malbut_interfaces.action')
     from rclpy.executors import SingleThreadedExecutor
@@ -45,13 +45,17 @@ def test_cloud_entrypoint_does_not_subscribe_to_lan_video(monkeypatch, tmp_path)
         raw = camera.create_publisher(Image, cloud.topics['rgb_topic'], qos_profile_sensor_data)
         debug = camera.create_publisher(
             CompressedImage, cloud.topics['debug_topic'], qos_profile_sensor_data)
+
+        def image_topics(bridge):
+            return {sub.topic_name for sub in bridge.node.subscriptions
+                    if sub.msg_type in (Image, CompressedImage)}
+
         try:
-            for bridge, expected in ((cloud, set()), (local, {
-                    cloud.topics['rgb_topic'], cloud.topics['debug_topic']})):
-                image_topics = {
-                    subscription.topic_name for subscription in bridge.node.subscriptions
-                    if subscription.msg_type in (Image, CompressedImage)}
-                assert image_topics == expected
+            assert image_topics(cloud) == set()
+            assert image_topics(local) == {raw.topic_name}
+            # The first LAN preview request registers demand before a frame exists.
+            with pytest.raises(ValueError, match='No recent image'):
+                local.data.jpeg('debug')
             deadline = time.monotonic() + 5.0
             while time.monotonic() < deadline:
                 raw.publish(Image(width=1, height=1, encoding='rgb8', step=3,
@@ -63,6 +67,8 @@ def test_cloud_entrypoint_does_not_subscribe_to_lan_video(monkeypatch, tmp_path)
             assert set(local.data.frames) == {'raw', 'debug'}
             assert local.data.jpeg('raw').startswith(b'\xff\xd8')
             assert local.data.jpeg('debug') == b'\xff\xd8\xff\xd9'
+            assert image_topics(local) == {raw.topic_name, debug.topic_name}
+            assert image_topics(cloud) == set()
             assert cloud.data.frames == {}
             assert cloud.data.snapshot()['video_age_s'] == {}
         finally:
