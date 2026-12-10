@@ -97,6 +97,9 @@ jobs:
     name: Malbut web lint and test
     runs-on: ubuntu-22.04
     needs: changes
+    permissions:
+      contents: read
+      actions: read
     defaults:
       run:
         working-directory: malbut_web
@@ -117,20 +120,28 @@ jobs:
           cache: npm
           cache-dependency-path: malbut_web/package-lock.json
 
+      - name: Check for a verified web result
+        if: needs.changes.outputs.web == 'true' && github.event_name == 'pull_request'
+        id: proof
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/web-ci-proof.py
+
       - name: Install dependencies
-        if: needs.changes.outputs.web == 'true'
+        if: needs.changes.outputs.web == 'true' && steps.proof.outputs.reused != 'true'
         run: npm ci
 
       # Blocking: what ships in the web image. Dev-only tooling advisories with
       # no fixed release yet (e.g. braces via eslint) are reported, not blocking.
       - name: Audit production dependencies
         if: needs.changes.outputs.web == 'true'
-        run: npm audit --omit=dev --audit-level=high
+        run: npm audit --package-lock-only --omit=dev --audit-level=high
 
       - name: Report all dependency advisories
         if: needs.changes.outputs.web == 'true'
         run: |
-          if ! npm audit --audit-level=high; then
+          if ! npm audit --package-lock-only --audit-level=high; then
             echo "::warning::npm audit reports high advisories in dev-only dependencies"
           fi
 
@@ -139,16 +150,22 @@ jobs:
         run: sh -n docker-entrypoint.sh
 
       - name: Lint
-        if: needs.changes.outputs.web == 'true'
+        if: needs.changes.outputs.web == 'true' && steps.proof.outputs.reused != 'true'
         run: npm run lint
 
       - name: Build
-        if: needs.changes.outputs.web == 'true'
+        if: needs.changes.outputs.web == 'true' && steps.proof.outputs.reused != 'true'
         run: npm run build
 
       - name: Test
-        if: needs.changes.outputs.web == 'true'
+        if: needs.changes.outputs.web == 'true' && steps.proof.outputs.reused != 'true'
         run: npm test
+
+      - name: Verified web inputs ${{ steps.proof.outputs.key }}
+        if: success() && steps.proof.outputs.key != ''
+        env:
+          REUSED: ${{ steps.proof.outputs.reused }}
+        run: echo "Web checks verified for these inputs (previous green result reused=$REUSED)."
 
   malbut-web-infra:
     name: Malbut web CDK build and test
@@ -255,87 +272,43 @@ jobs:
       - uses: actions/checkout@v6
         if: needs.changes.outputs.ros == 'true'
 
-      # ubuntu-22.04 runners ship an LLVM toolchain, and libunwind-15-dev
-      # declares "Conflicts: libunwind-dev". That makes libgoogle-glog-dev
-      # uninstallable, which in turn breaks libceres-dev, ros-humble-slam-toolbox
-      # and ros-humble-nav2-bringup during rosdep install. Drop the versioned
-      # LLVM copies so apt can resolve the plain libunwind-dev again.
-      - name: Unblock libunwind-dev
+      - name: Prepare ROS dependency image inputs
         if: needs.changes.outputs.ros == 'true'
+        id: ros-image
         shell: bash
         run: |
-          echo "installed libunwind packages before:"
-          dpkg -l | grep -E '^ii +libunwind' || echo "  (none)"
-          mapfile -t blockers < <(dpkg -l | awk '/^ii +libunwind-[0-9]+-dev/{print $2}')
-          if [ "${#blockers[@]}" -gt 0 ]; then
-            echo "removing conflicting: ${blockers[*]}"
-            sudo apt-get remove -y "${blockers[@]}"
-          else
-            echo "no versioned libunwind -dev package conflicts with libunwind-dev"
-          fi
-          echo "installed libunwind packages after:"
-          dpkg -l | grep -E '^ii +libunwind' || echo "  (none)"
-          # Informational: surface a still-blocked chain here instead of letting
-          # it surface as an opaque rosdep failure hundreds of lines later.
-          if apt-get install -s libgoogle-glog-dev >/dev/null 2>&1; then
-            echo "libgoogle-glog-dev resolves; the ceres/slam_toolbox chain is clear"
-          else
-            echo "WARNING: libgoogle-glog-dev is still unresolvable" >&2
-            apt-get install -s libgoogle-glog-dev 2>&1 | tail -20 >&2 || true
-          fi
-
-      - name: Install ROS and package dependencies
-        if: needs.changes.outputs.ros == 'true'
-        timeout-minutes: 20
-        env:
-          ROS_APT_SOURCE_VERSION: "1.2.0"
-        run: |
-          # ROS tests do not use Chrome. Its preinstalled apt source can fail
-          # with a Hash Sum mismatch and prevent unrelated ROS installation.
-          for apt_source in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
-            if [ -f "$apt_source" ] && grep -q 'dl.google.com/linux/chrome' "$apt_source"; then
-              echo "Disabling unused Chrome apt source: $apt_source"
-              sudo mv "$apt_source" "$apt_source.disabled"
-            fi
+          context="$RUNNER_TEMP/malbut-ros-image"
+          mkdir -p "$context/manifests"
+          cp .github/scripts/ros-ci.Dockerfile "$context/Dockerfile"
+          read -r -a paths <<< "$ROS_PATHS"
+          for i in "${!paths[@]}"; do
+            install -D "${paths[i]}/package.xml" "$context/manifests/$i/package.xml"
           done
-          # Retain all runner mirrors, trying Ubuntu archives before slow Azure.
-          sudo python3 .github/scripts/prefer-apt-fallbacks.py
-          curl --fail --location --retry 3 \
-            --connect-timeout 10 --max-time 60 \
-            --output /tmp/ros2-apt-source.deb \
-            "https://github.com/ros-infrastructure/ros-apt-source/releases/download/${ROS_APT_SOURCE_VERSION}/ros2-apt-source_${ROS_APT_SOURCE_VERSION}.jammy_all.deb"
-          sudo dpkg -i /tmp/ros2-apt-source.deb
-          # rosdep invokes apt itself, so apply download limits to those calls too.
-          printf '%s\n' 'Acquire::Retries "3";' \
-            'Acquire::http::Timeout "30";' 'Acquire::https::Timeout "30";' | \
-            sudo tee /etc/apt/apt.conf.d/99-malbut-ci >/dev/null
-          ros_tools=()
-          if [ "$ROS_FULL" = 'true' ]; then
-            ros_tools=(ros-humble-xacro)
-          fi
-          sudo apt-get update
-          sudo apt-get install -y \
-            python3-colcon-common-extensions \
-            python3-rosdep \
-            ros-humble-ros-base \
-            "${ros_tools[@]}"
-          if [ ! -f /etc/ros/rosdep/sources.list.d/20-default.list ]; then
-            sudo rosdep init
-          fi
-          rosdep update
-          # ament_python is a colcon build type, not an installable ROS package.
-          python3 -c 'import colcon_ros.task.ament_python.build'
-          read -r -a package_paths <<< "$ROS_PATHS"
-          rosdep install --from-paths "${package_paths[@]}" --ignore-src \
-            --rosdistro humble \
-            --skip-keys "ament_python python3-torchvision-pip python3-ultralytics-pip" \
-            --dependency-types build --dependency-types buildtool \
-            --dependency-types build_export --dependency-types exec \
-            --dependency-types test -r -y
+          echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+          echo "uid=$(id -u)" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+        if: needs.changes.outputs.ros == 'true'
+
+      - name: Load ROS dependency image
+        if: needs.changes.outputs.ros == 'true'
+        timeout-minutes: 25
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ runner.temp }}/malbut-ros-image
+          build-args: |
+            ROS_FULL=${{ env.ROS_FULL }}
+            DEPENDENCY_WEEK=${{ steps.ros-image.outputs.week }}
+            RUNNER_UID=${{ steps.ros-image.outputs.uid }}
+          pull: true
+          load: true
+          tags: malbut-ros-ci:local
+          cache-from: type=gha,scope=malbut-ros-deps-${{ env.ROS_FULL }}
+          cache-to: type=gha,scope=malbut-ros-deps-${{ env.ROS_FULL }},mode=min,ignore-error=true
 
       - name: Build ROS packages
         if: needs.changes.outputs.ros == 'true'
-        shell: bash
+        shell: bash .github/scripts/ros-ci-shell.sh {0}
         run: |
           # Contract tests do not infer or download model runtimes. Upstream
           # skips its optional uv sync when uv is not on the build PATH.
@@ -348,7 +321,7 @@ jobs:
 
       - name: Verify Agent ROS test dependencies
         if: needs.changes.outputs.agent == 'true'
-        shell: bash
+        shell: bash .github/scripts/ros-ci-shell.sh {0}
         run: |
           source /opt/ros/humble/setup.bash
           source install/setup.bash
@@ -371,7 +344,7 @@ jobs:
       - name: Run changed ROS package tests
         if: needs.changes.outputs.ros == 'true'
         timeout-minutes: 20
-        shell: bash
+        shell: bash .github/scripts/ros-ci-shell.sh {0}
         run: |
           source /opt/ros/humble/setup.bash
           source install/setup.bash
@@ -390,7 +363,7 @@ jobs:
 
       - name: Run Agent ROS communication tests
         if: needs.changes.outputs.agent == 'true'
-        shell: bash
+        shell: bash .github/scripts/ros-ci-shell.sh {0}
         run: |
           source /opt/ros/humble/setup.bash
           source install/setup.bash
@@ -399,7 +372,7 @@ jobs:
 
       - name: Validate robot Xacro
         if: needs.changes.outputs.ros_full == 'true'
-        shell: bash
+        shell: bash .github/scripts/ros-ci-shell.sh {0}
         run: |
           source /opt/ros/humble/setup.bash
           source install/setup.bash
@@ -408,7 +381,7 @@ jobs:
 
       - name: Validate navigation launch
         if: needs.changes.outputs.ros_full == 'true'
-        shell: bash
+        shell: bash .github/scripts/ros-ci-shell.sh {0}
         run: |
           source /opt/ros/humble/setup.bash
           source install/setup.bash
