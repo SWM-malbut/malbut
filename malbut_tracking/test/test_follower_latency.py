@@ -43,6 +43,7 @@ def _follower():
         'minimum_confidence': 0.2,
         'acquisition_minimum_confidence': 0.5,
         'camera_label_gate_m': 0.4,
+        'camera_negative_evidence_frames': 2,
         'maximum_person_speed_mps': 2.0,
         'lidar_reassociation_max_distance_m': 1.5,
         'prediction_horizon_s': 0.4,
@@ -358,6 +359,58 @@ def test_visible_handoff_reaches_normal_lidar_control_without_overriding_rgb(loc
             label, 20_000_000_000 + message.header.stamp.nanosec,
             allow_camera_negative_rebind=False)
     assert follower._accept_lidar_continuation.call_count == 6
+
+
+@pytest.mark.parametrize('local_only', [False, True])
+@pytest.mark.parametrize('offsets, binds', [([0.0], True), ([-0.15, 0.15], False)])
+def test_last_metric_camera_frame_can_label_a_later_unique_scan(local_only, offsets, binds):
+    follower = _follower()
+    follower._local_only = local_only
+    follower._tracking_source = 'camera'
+    follower._observed_track_id, follower._detector_track_id = 'person-1', 'rgb-id'
+    follower._last_camera_seen_s = 19.9
+    follower._last_precise_camera_position = Point2D(1.0, 0.0)
+    for name in ('_fresh_precise_camera_position', '_fusion_stamps_match'):
+        setattr(follower, name, MethodType(getattr(PersonFollowerNode, name), follower))
+    follower._robot_pose = Mock(return_value=(Point2D(0, 0), 0.0))
+    tracker = follower._obstacle_tracker = ObstacleTargetTracker(confirmation_hits=2)
+    follower._accept_lidar_proximity = Mock(return_value=False)
+    follower._accept_lidar_continuation = Mock()
+    follower._publish_track_markers = Mock()
+    for ns in (0, 50_000_000):
+        msg = LidarClusterArray()
+        msg.header.frame_id = 'map'
+        msg.header.stamp.sec, msg.header.stamp.nanosec = 20, ns
+        for y in offsets:
+            leg = LidarCluster(point_count=3, extent_m=.08)
+            leg.position.x, leg.position.y = 1.0, y
+            msg.clusters.append(leg)
+        follower._now_seconds.return_value = 20 + ns / 1e9
+        PersonFollowerNode._on_lidar_clusters(follower, msg)
+    if binds:
+        assert tracker.target.detector_track_id == 'rgb-id'
+        follower._accept_lidar_continuation.assert_called_once()
+    else:
+        assert tracker.target is None
+        follower._accept_lidar_continuation.assert_not_called()
+
+
+@pytest.mark.parametrize('camera_misses,scan_misses,accepted', [
+    (0, 0, False), (1, 0, False), (2, 0, True), (2, 1, False),
+])
+def test_two_camera_misses_release_control_only_to_a_measured_track(
+        camera_misses, scan_misses, accepted):
+    follower = _follower()
+    follower._last_camera_seen_s, follower._last_lidar_stamp_s = 19.8, None
+    follower._settings = SimpleNamespace(observation_loss_debounce_s=0.75)
+    follower._camera_miss_count = camera_misses
+    follower._robot_pose = Mock(return_value=(Point2D(0, 0), 0.0))
+    follower._record_observed_bearing = Mock()
+    measured = SimpleNamespace(stamp_seconds=20.0, track=SimpleNamespace(
+        confirmed=True, misses=scan_misses, position=Point2D(1, 1), velocity=Point2D(0, 1)))
+    assert PersonFollowerNode._accept_lidar_continuation(
+        follower, measured, 20_000_000_000) is accepted
+    assert follower._accept_map_target.called is accepted
 
 
 def test_accepted_delayed_camera_frame_keeps_its_original_observation_time():

@@ -227,6 +227,23 @@ def test_camera_corrects_label_to_clearly_better_observed_track():
     assert corrected.track.position.x == pytest.approx(1.55)
 
 
+@pytest.mark.parametrize('same_id', [True, False])
+def test_camera_during_one_missing_scan_keeps_only_the_same_identity(same_id):
+    tracker = _tracker(confirmation_hits=2)
+    _step(tracker, {(5, 5)}, 1.0)
+    _step(tracker, {(5, 5)}, 1.1)
+    point = Point2D(0.55, 0.55)
+    original = tracker.bind('person', point, 'id-1')
+    assert _step(tracker, set(), 1.2) is None
+    assert tracker.bind('person', point, 'id-1' if same_id else 'id-2') is None
+    measured = _step(tracker, {(5, 5)}, 1.3)
+    if same_id:
+        assert measured.track.track_id == original.track.track_id
+        assert measured.track.misses == 0
+    else:
+        assert measured is None and tracker.target is None
+
+
 def test_visible_camera_clears_inconsistent_unobserved_lidar_label():
     """A stale obstacle cannot remain the person while RGB-D sees elsewhere."""
     tracker = _tracker(confirmation_hits=1)

@@ -1184,6 +1184,16 @@ class PersonFollowerNode(Node):
         labeled = self._obstacle_tracker.update(
             clusters, stamp_s, split_assignment=self._local_only,
         )
+        # The confirming scan can arrive *after* the final metric camera frame.
+        # Only attach it using that same fresh camera point and a unique match.
+        if (labeled is None and fresh_camera_position is not None and self._observed_track_id
+                and self._obstacle_tracker.target is None):
+            gate = float(self.get_parameter('camera_label_gate_m').value)
+            matches = [t for t in self._obstacle_tracker.tracks if not t.misses
+                       and distance(t.position, fresh_camera_position) <= gate]
+            if len(matches) == 1 and matches[0].confirmed:
+                labeled = self._obstacle_tracker.bind_observed_track(
+                    self._observed_track_id, matches[0].track_id, self._detector_track_id)
         reassociated = None
         if (labeled is None and gate_center is not None and fresh_camera_position is None
                 and self._target_mode == FollowPerson.Goal.VISIBLE_PERSON):
@@ -1458,6 +1468,8 @@ class PersonFollowerNode(Node):
             settings is not None
             and camera_age_s <= settings.observation_loss_debounce_s
             and not allow_camera_negative_rebind
+            and self._camera_miss_count < int(
+                self.get_parameter('camera_negative_evidence_frames').value)
         ):
             # RGB-D owns the map target while it is current. Do not let an
             # asynchronous LiDAR update replace that authoritative point.
@@ -1916,10 +1928,12 @@ class PersonFollowerNode(Node):
                 self._nav2.cancel()
                 return
             half_fov = 0.5 * float(self.get_parameter('camera_horizontal_fov_rad').value)
-            keep_facing = (decision.command == FollowCommand.RETREAT
-                           or previous_command == FollowCommand.ALIGN)
-            turn_at = half_fov if keep_facing else math.pi / 2
-            if abs(normalize_angle(decision.goal.yaw - heading)) >= turn_at:
+            # Reacquire the camera at its actual edge. Release slightly inside
+            # the image to avoid alternating Spin/FollowPath on noisy bearings.
+            error = abs(normalize_angle(decision.goal.yaw - heading))
+            keep_turning = previous_command == FollowCommand.ALIGN and error > max(
+                0.0, half_fov - float(self.get_parameter('alignment_angle_tolerance_rad').value))
+            if error >= half_fov or keep_turning:
                 decision = FollowDecision(FollowCommand.ALIGN, decision.goal, 'face LiDAR target')
         if decision.command != previous_command:
             self._reset_tracking_plan_cadence()
@@ -2491,15 +2505,21 @@ class PersonFollowerNode(Node):
                 self._nav2.cancel()
             return
         if self._nav2.busy:
-            same_heading = (
+            active_spin = (
                 self._nav2.mode == MotionMode.SPIN
                 and not self._nav2.stopping
                 and self._alignment_target_yaw is not None
-                and abs(normalize_angle(
-                    target_yaw - self._alignment_target_yaw
-                )) <= 2.0 * tolerance
             )
-            if not same_heading:
+            keep_spin = False
+            if active_spin:
+                remaining = normalize_angle(self._alignment_target_yaw - robot_yaw)
+                keep_spin = abs(normalize_angle(
+                    target_yaw - self._alignment_target_yaw)) <= 2.0 * tolerance
+                if self._tracking_source in {'lidar', 'lidar_proximity'}:
+                    # If the person moves farther around the same side, the
+                    # current turn is still a useful prefix of the next turn.
+                    keep_spin |= remaining * turn_angle > 0 and abs(remaining) <= abs(turn_angle)
+            if not keep_spin:
                 self._alignment_target_yaw = None
                 if not self._nav2.stopping or self._nav2.mode is not None:
                     self._nav2.cancel()

@@ -28,6 +28,7 @@ def follower():
     motion.spin = Mock(side_effect=start_spin)
     motion.cancel = Mock(side_effect=cancel)
     return SimpleNamespace(
+        _tracking_source='camera',
         _nav2=motion,
         _path_planner=SimpleNamespace(cancel=Mock()),
         _last_goal_position=None,
@@ -84,6 +85,17 @@ def test_world_heading_wraparound_is_not_a_large_change(follower):
     align(follower, -math.pi + 0.02)
     follower._nav2.cancel.assert_not_called()
     assert follower._nav2.spin.call_count == 1
+
+
+@pytest.mark.parametrize('side', [-1, 1])
+def test_walking_further_to_the_same_side_keeps_the_useful_spin(follower, side):
+    follower._tracking_source = 'lidar'
+    for target, heading in ((0.8, 0.0), (1.1, 0.1), (1.4, 0.2), (1.7, 0.3)):
+        align(follower, side * target, side * heading)
+    follower._nav2.spin.assert_called_once()
+    follower._nav2.cancel.assert_not_called()
+    align(follower, -side * 0.8, side * 0.35)
+    follower._nav2.cancel.assert_called_once()
 
 
 def test_navigation_stops_before_any_relative_spin_is_sent(follower):
