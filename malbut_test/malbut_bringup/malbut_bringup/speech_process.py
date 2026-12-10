@@ -156,7 +156,8 @@ def run(command, startup_timeout_s, *, wait_for_ready=False, retry_delays=(5.0, 
                         return 124
                     pulse_selector = environment.get('MALBUT_STT_PULSE_SOURCE', '').strip()
                     watch_shared = (
-                        microphone_device == 0 and bool(environment.get('MALBUT_SHARED_MICROPHONE'))
+                        microphone_device == 0
+                        and bool(environment.get('MALBUT_SHARED_MICROPHONE'))
                     )
                     if ((pulse_selector or watch_shared)
                             and shutdown_deadline is None and time.monotonic() >= source_check_at):

@@ -125,7 +125,11 @@ DJI = {
 def test_resolve_pulse_source_matches_dji_keyword_and_ignores_monitors(monkeypatch):
     sources = [
         XFM,
-        {**DJI, 'name': DJI['name'] + '.monitor', 'properties': {**DJI['properties'], 'device.class': 'monitor'}},
+        {
+            **DJI,
+            'name': DJI['name'] + '.monitor',
+            'properties': {**DJI['properties'], 'device.class': 'monitor'},
+        },
         DJI,
     ]
     monkeypatch.setattr(subprocess, 'run', Mock(
@@ -138,7 +142,9 @@ def test_resolve_pulse_source_matches_dji_keyword_and_ignores_monitors(monkeypat
 def test_resolve_pulse_source_fails_closed_when_missing_or_ambiguous(monkeypatch, sources):
     monkeypatch.setattr(subprocess, 'run', Mock(
         return_value=SimpleNamespace(stdout=json.dumps(sources))))
-    with pytest.raises(speech_audio.SharedMicrophoneNotFoundError, match='requires one PulseAudio'):
+    with pytest.raises(
+        speech_audio.SharedMicrophoneNotFoundError, match='requires one PulseAudio'
+    ):
         speech_audio.resolve_pulse_source('match:DJI', {})
 
 

@@ -92,7 +92,11 @@ def _list_pulse_sources(environment):
 def _is_physical_source(source):
     properties = source.get('properties', {})
     name = source.get('name', '')
-    return bool(name) and not name.endswith('.monitor') and properties.get('device.class') != 'monitor'
+    return (
+        bool(name)
+        and not name.endswith('.monitor')
+        and properties.get('device.class') != 'monitor'
+    )
 
 
 def resolve_pulse_source(selector, environment):
