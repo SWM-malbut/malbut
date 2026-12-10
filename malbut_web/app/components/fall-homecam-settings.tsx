@@ -121,7 +121,7 @@ export function FallHomecamSettings({ deviceId, isOwner, cameraEnabled, recordin
     { title: "낙상 감지", desc: "말벗이 낙상을 살펴요. 끄면 녹화와 실시간 보기는 그대로예요.",
       checked: fall?.settings.enabled ?? false, needsCamera: true, busy: !fall || busy === "enabled",
       onChange: () => void updateFall("enabled", !fall?.settings.enabled) },
-    { title: "클라우드 AI 확인 동의", desc: "낙상이 의심될 때, 그리고 직접 신고한 순간을 외부 AI로 보내 한 번 더 확인해요.",
+    { title: "클라우드 AI 확인 동의", desc: "낙상이 의심될 때·직접 신고한 순간의 AI 확인과 말벗 음성 대화 중 현재 화면(앞에 보기) 전송에 필요해요.",
       checked: fall?.settings.cloudConsent ?? false, needsCamera: true, busy: !fall || busy === "cloudConsent",
       onChange: () => void updateFall("cloudConsent", !fall?.settings.cloudConsent) },
     // Not in the mockup: the existing live microphone switch is kept so the feature does not disappear.
