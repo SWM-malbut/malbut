@@ -18,6 +18,8 @@ jobs:
     name: Detect changed modules
     runs-on: ubuntu-22.04
     outputs:
+      lint: ${{ steps.modules.outputs.lint }}
+      ci_tools: ${{ steps.modules.outputs.ci_tools }}
       web: ${{ steps.modules.outputs.web }}
       infra: ${{ steps.modules.outputs.infra }}
       ros: ${{ steps.modules.outputs.ros }}
@@ -33,9 +35,6 @@ jobs:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
-
-      - name: Test module selector
-        run: .github/scripts/test-detect-ci-modules.sh
 
       - name: Select affected test groups
         id: modules
@@ -53,6 +52,8 @@ jobs:
   lint:
     name: Lint
     runs-on: ubuntu-22.04
+    needs: changes
+    if: needs.changes.outputs.lint == 'true'
     steps:
       - uses: actions/checkout@v6
         with:
@@ -67,10 +68,11 @@ jobs:
       - name: Install static-analysis tools
         run: python -m pip install -r .github/requirements/lint.txt
 
-      - name: Test ratchet static checks
+      - name: Test CI tools
+        if: needs.changes.outputs.ci_tools == 'true'
         env:
           RATCHET_REQUIRE_TOOLS: "1"
-        run: python .github/scripts/test-ratchet-static-checks.py
+        run: .github/scripts/test-detect-ci-modules.sh
 
       - name: Check changed Python files
         env:
@@ -97,6 +99,7 @@ jobs:
     name: Malbut web lint and test
     runs-on: ubuntu-22.04
     needs: changes
+    if: needs.changes.outputs.web == 'true'
     permissions:
       contents: read
       actions: read
@@ -104,16 +107,9 @@ jobs:
       run:
         working-directory: malbut_web
     steps:
-      - name: Skip unchanged Malbut web
-        if: needs.changes.outputs.web != 'true'
-        run: echo "No Malbut web files changed."
-        working-directory: .
-
       - uses: actions/checkout@v6
-        if: needs.changes.outputs.web == 'true'
 
       - name: Use Node.js 22
-        if: needs.changes.outputs.web == 'true'
         uses: actions/setup-node@v6
         with:
           node-version: "22.13.0"
@@ -121,7 +117,7 @@ jobs:
           cache-dependency-path: malbut_web/package-lock.json
 
       - name: Check for a verified web result
-        if: needs.changes.outputs.web == 'true' && github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request'
         id: proof
         working-directory: .
         env:
@@ -129,36 +125,33 @@ jobs:
         run: python3 .github/scripts/web-ci-proof.py
 
       - name: Install dependencies
-        if: needs.changes.outputs.web == 'true' && steps.proof.outputs.reused != 'true'
+        if: steps.proof.outputs.reused != 'true'
         run: npm ci
 
       # Blocking: what ships in the web image. Dev-only tooling advisories with
       # no fixed release yet (e.g. braces via eslint) are reported, not blocking.
       - name: Audit production dependencies
-        if: needs.changes.outputs.web == 'true'
         run: npm audit --package-lock-only --omit=dev --audit-level=high
 
       - name: Report all dependency advisories
-        if: needs.changes.outputs.web == 'true'
         run: |
           if ! npm audit --package-lock-only --audit-level=high; then
             echo "::warning::npm audit reports high advisories in dev-only dependencies"
           fi
 
       - name: Validate Docker entrypoint
-        if: needs.changes.outputs.web == 'true'
         run: sh -n docker-entrypoint.sh
 
       - name: Lint
-        if: needs.changes.outputs.web == 'true' && steps.proof.outputs.reused != 'true'
+        if: steps.proof.outputs.reused != 'true'
         run: npm run lint
 
       - name: Build
-        if: needs.changes.outputs.web == 'true' && steps.proof.outputs.reused != 'true'
+        if: steps.proof.outputs.reused != 'true'
         run: npm run build
 
       - name: Test
-        if: needs.changes.outputs.web == 'true' && steps.proof.outputs.reused != 'true'
+        if: steps.proof.outputs.reused != 'true'
         run: npm test
 
       - name: Verified web inputs ${{ steps.proof.outputs.key }}
@@ -171,20 +164,14 @@ jobs:
     name: Malbut web CDK build and test
     runs-on: ubuntu-22.04
     needs: changes
+    if: needs.changes.outputs.infra == 'true'
     defaults:
       run:
         working-directory: malbut_web/infra/cdk
     steps:
-      - name: Skip unchanged Malbut web infrastructure
-        if: needs.changes.outputs.infra != 'true'
-        run: echo "No Malbut web infrastructure files changed."
-        working-directory: .
-
       - uses: actions/checkout@v6
-        if: needs.changes.outputs.infra == 'true'
 
       - name: Use Node.js 22
-        if: needs.changes.outputs.infra == 'true'
         uses: actions/setup-node@v6
         with:
           node-version: "22.13.0"
@@ -195,22 +182,18 @@ jobs:
             malbut_web/infra/aws/push-broker/package-lock.json
 
       - name: Install dependencies
-        if: needs.changes.outputs.infra == 'true'
         run: |
           npm ci
           npm --prefix ../aws/kvs-broker ci
           npm --prefix ../aws/push-broker ci
 
       - name: Build
-        if: needs.changes.outputs.infra == 'true'
         run: npm run build
 
       - name: Test
-        if: needs.changes.outputs.infra == 'true'
         run: npm test
 
       - name: Synthesize CloudFormation template
-        if: needs.changes.outputs.infra == 'true'
         run: npm run synth -- -c authMigrationPhase=cleanup --no-lookups --quiet
 
   agent-python:
@@ -258,6 +241,7 @@ jobs:
     name: Test
     runs-on: ubuntu-22.04
     needs: changes
+    if: needs.changes.outputs.ros == 'true'
     env:
       ROS_FULL: ${{ needs.changes.outputs.ros_full }}
       ROS_PACKAGES: ${{ needs.changes.outputs.ros_packages }}
@@ -265,15 +249,9 @@ jobs:
       ROS_TEST_PACKAGES: ${{ needs.changes.outputs.ros_test_packages }}
       ROS_ASSETS: ${{ needs.changes.outputs.assets }}
     steps:
-      - name: Skip unchanged ROS packages
-        if: needs.changes.outputs.ros != 'true'
-        run: echo "No ROS package files changed."
-
       - uses: actions/checkout@v6
-        if: needs.changes.outputs.ros == 'true'
 
       - name: Prepare ROS dependency image inputs
-        if: needs.changes.outputs.ros == 'true'
         id: ros-image
         shell: bash
         run: |
@@ -288,10 +266,8 @@ jobs:
           echo "uid=$(id -u)" >> "$GITHUB_OUTPUT"
 
       - uses: docker/setup-buildx-action@v3
-        if: needs.changes.outputs.ros == 'true'
 
       - name: Load ROS dependency image
-        if: needs.changes.outputs.ros == 'true'
         timeout-minutes: 25
         uses: docker/build-push-action@v6
         with:
@@ -307,7 +283,6 @@ jobs:
           cache-to: type=gha,scope=malbut-ros-deps-${{ env.ROS_FULL }},mode=min,ignore-error=true
 
       - name: Build ROS packages
-        if: needs.changes.outputs.ros == 'true'
         shell: bash .github/scripts/ros-ci-shell.sh {0}
         run: |
           # Contract tests do not infer or download model runtimes. Upstream
@@ -342,7 +317,6 @@ jobs:
 
 
       - name: Run changed ROS package tests
-        if: needs.changes.outputs.ros == 'true'
         timeout-minutes: 20
         shell: bash .github/scripts/ros-ci-shell.sh {0}
         run: |
@@ -391,26 +365,20 @@ jobs:
     name: Homecam build and test
     runs-on: ubuntu-22.04
     needs: changes
+    if: needs.changes.outputs.homecam == 'true'
     timeout-minutes: 60
     steps:
-      - name: Skip unchanged Homecam agent
-        if: needs.changes.outputs.homecam != 'true'
-        run: echo "No Homecam agent files changed."
-
       - uses: actions/checkout@v6
-        if: needs.changes.outputs.homecam == 'true'
         with:
           path: src/malbut
 
       - name: Cache pinned KVS WebRTC SDK
-        if: needs.changes.outputs.homecam == 'true'
         uses: actions/cache@v4
         with:
           path: .deps/amazon-kinesis-video-streams-webrtc-sdk-c-v1.19.1
           key: kvs-webrtc-${{ runner.os }}-${{ hashFiles('src/malbut/homecam_agent/scripts/build_kvs_webrtc_sdk.sh') }}
 
       - name: Unblock libunwind-dev
-        if: needs.changes.outputs.homecam == 'true'
         shell: bash
         run: |
           echo "installed libunwind packages before:"
@@ -426,7 +394,6 @@ jobs:
           dpkg -l | grep -E '^ii +libunwind' || echo "  (none)"
 
       - name: Configure ROS apt source
-        if: needs.changes.outputs.homecam == 'true'
         timeout-minutes: 10
         env:
           ROS_APT_SOURCE_VERSION: "1.2.0"
@@ -461,7 +428,6 @@ jobs:
           rosdep update
 
       - name: Install Malbut dependencies
-        if: needs.changes.outputs.homecam == 'true'
         shell: bash
         run: |
           source /opt/ros/humble/setup.bash
@@ -482,7 +448,6 @@ jobs:
           sudo apt-get install -y python3-pil python3-aiohttp python3-yaml
 
       - name: Build and test homecam
-        if: needs.changes.outputs.homecam == 'true'
         shell: bash
         working-directory: src/malbut
         run: |

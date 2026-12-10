@@ -84,7 +84,7 @@ class ModuleSelectionTests(unittest.TestCase):
             ('README.md', '00000'),
             ('.github/workflows/ci.yml', '11111'),
             ('.github/scripts/detect-ci-modules.sh', '11111'),
-            ('.github/scripts/test-detect-ci-modules.sh', '11111'),
+            ('.github/scripts/test-detect-ci-modules.sh', '00000'),
             ('', '00000'),
             ('malbut_agent_server/memory.py malbut_web/app/page.tsx', '10100'),
             ('malbut_agent_server/memory.py malbut_stt/node.py', '00100'),
@@ -129,6 +129,42 @@ class ModuleSelectionTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertIn('homecam_agent/homecam_media_agent',
                               SELECTOR.selection([path])['ros_paths'].split())
+
+    def test_ci_self_tests_and_product_changes_are_independent(self):
+        tool_test = '.github/scripts/test-select-ci.py'
+        docs = SELECTOR.selection(['README.md'])
+        self.assertEqual((docs['lint'], docs['ci_tools']), ('false', 'false'))
+        for paths, expected in (
+            ([tool_test], ('true', 'false', 'false')),
+            (['malbut_tracking/tracker.py'], ('false', 'true', 'false')),
+            ([tool_test, 'malbut_tracking/tracker.py'], ('true', 'true', 'false')),
+            (['.github/workflows/ci.yml'], ('true', 'true', 'true')),
+        ):
+            result = SELECTOR.selection(paths)
+            self.assertEqual(result['lint'], 'true')
+            self.assertEqual((result['ci_tools'], result['ros'], result['homecam']), expected)
+        self.assertEqual(SELECTOR.selection([], full=True)['ci_tools'], 'true')
+
+    def test_detector_keeps_one_test_owner_and_its_offline_consumers(self):
+        detector = 'homecam_agent/homecam_detector/'
+        media = 'homecam_agent/homecam_media_agent/src/node.cpp'
+        for prefix in ('', 'malbut_test/'):
+            runtime = prefix + detector + 'homecam_detector/detector_node.py'
+            for path, offline in ((runtime, 'true'),
+                                  (prefix + detector + 'test/test_detector_pose.py', 'false')):
+                result = SELECTOR.selection([path])
+                self.assertEqual(result['ros_test_packages'], 'homecam_detector')
+                self.assertEqual(result['homecam'], 'false')
+                self.assertEqual(result['fall_python'], offline)
+            for paths in ([runtime, media], [media, runtime], [prefix + detector + 'package.xml']):
+                result = SELECTOR.selection(paths)
+                self.assertEqual(result['homecam'], 'true')
+                self.assertEqual(result['ros'], 'false')
+            result = SELECTOR.selection([runtime, 'malbut_tracking/src/tracker.cpp'])
+            self.assertEqual(result['ros_test_packages'], 'homecam_detector malbut_tracking')
+        full = SELECTOR.selection([], full=True)
+        self.assertEqual(full['homecam'], 'true')
+        self.assertNotIn('homecam_detector', full['ros_test_packages'].split())
 
     def test_shell_entrypoint_uses_git_diff_and_conservative_base_fallbacks(self):
         def invoke(*args):
@@ -210,7 +246,7 @@ class SpeechSelectionTests(unittest.TestCase):
 
     def test_shared_ci_and_explicit_full_remain_full(self):
         for path in ('.github/workflows/ci.yml', '.github/scripts/select-ci.py',
-                     '.github/scripts/test-select-ci.py', 'malbut_removed/package.xml'):
+                     'malbut_removed/package.xml'):
             with self.subTest(path=path):
                 result = SELECTOR.selection([path])
                 self.assert_broad(result)
@@ -351,7 +387,7 @@ class FallSelectionTests(unittest.TestCase):
                 self.assertEqual(result['agent'], 'true')
         for path in ('homecam_agent/test/test_robot_launch.py',
                      'homecam_agent/scripts/new_fall_node.py',
-                     'homecam_agent/homecam_detector/homecam_detector/detector_node.py'):
+                     'homecam_agent/homecam_detector/setup.py'):
             with self.subTest(path=path):
                 self.assertEqual(SELECTOR.selection([path])['homecam'], 'true')
 

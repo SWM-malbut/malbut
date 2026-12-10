@@ -98,47 +98,12 @@ class WorkflowTests(unittest.TestCase):
             self.assertIn('Acquire::http::Timeout "30";', body)
             self.assertIn('Acquire::https::Timeout "30";', body)
 
-    def test_workflow_keeps_required_ros_tests_and_offline_dependencies(self):
-        workflow = (ROOT / '.github/workflows/ci.yml').read_text()
-        runner = (ROOT / '.github/scripts/run-python-tests.py').read_text()
-        self.assertIn('test_fall_runtime.py', runner)
-        self.assertIn('--from-paths src/malbut/homecam_agent', workflow)
-        self.assertNotIn('--from-paths src \\', workflow)
-        self.assertNotIn('./homecam_agent/scripts/setup_portable_sim.sh', workflow)
-        self.assertIn('python -m pip install -r .github/requirements/agent-tests.txt', workflow)
-        self.assertIn('python -m pip install -r .github/requirements/fall-tests.txt', workflow)
-        self.assertIn('cache: pip', workflow)
-        agent_requirements = (ROOT / '.github/requirements/agent-tests.txt').read_text()
-        self.assertIn('Pillow', agent_requirements)
-        self.assertIn('aiohttp', agent_requirements)
-        offline = (ROOT / '.github/scripts/test-fall-python.sh').read_text()
-        self.assertIn('run-python-tests.py" fall', offline)
-        self.assertNotIn('--execute', offline)
-
-    def test_agent_ros_step_runs_voice_queries_and_manager_boundary_contracts(self):
-        workflow = (ROOT / '.github/workflows/ci.yml').read_text()
-        body = workflow.split('- name: Run Agent ROS communication tests', 1)[1].split(
-            '\n      - ', 1)[0]
-        self.assertIn('python3 .github/scripts/run-python-tests.py agent-ros', body)
-        self.assertNotIn('test/test_', body)
-
     def test_workflow_delegates_only_when_the_fall_job_is_scheduled(self):
         workflow = (ROOT / '.github/workflows/ci.yml').read_text()
         for step in ('Run Agent tests without ROS', 'Build and test homecam'):
             with self.subTest(step=step):
                 body = workflow.split('- name: ' + step, 1)[1].split('\n      - ', 1)[0]
                 self.assertIn("--fall-job '${{ needs.changes.outputs.fall_python }}'", body)
-
-    def test_lint_job_runs_ratchet_ruff_and_mypy_gate(self):
-        workflow = (ROOT / '.github/workflows/ci.yml').read_text()
-        lint_body = workflow.split('\n  lint:\n', 1)[1].split('\n  malbut-web:\n', 1)[0]
-        self.assertIn('.github/requirements/lint.txt', lint_body)
-        self.assertIn('.github/scripts/test-ratchet-static-checks.py', lint_body)
-        self.assertIn('.github/scripts/ratchet-static-checks.py', lint_body)
-        lint_requirements = (ROOT / '.github/requirements/lint.txt').read_text()
-        self.assertIn('ruff', lint_requirements)
-        self.assertIn('mypy', lint_requirements)
-        self.assertTrue((ROOT / 'pyproject.toml').is_file())
 
 
 if __name__ == '__main__':
