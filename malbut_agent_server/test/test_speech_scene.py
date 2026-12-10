@@ -216,6 +216,9 @@ def test_releasing_raw_pixels_preserves_frozen_image_until_revocation():
     ('오늘 날씨 어때?', False),
     ('고마워', False),
     ('앞에 뭐가 보여?', True),
+    ('앞에 봐', True),
+    ('앞 봐', True),
+    ('앞 좀 봐줘', True),
     ('저게 뭐야?', True),
     ('사진 보고 조금 움직여줘', True),
     ('왼쪽으로 돌아줘', True),
@@ -342,3 +345,51 @@ assert 'cv_bridge' not in sys.modules, 'cv_bridge must not be loaded by agent_co
         capture_output=True, text=True, env=env, check=False,
     )
     assert result.returncode == 0, result.stderr + result.stdout
+
+
+def test_latest_scene_reports_specific_unavailability_reasons():
+    now = [100.0]
+    cache = LatestScene(cloud_settings_required=True, clock=lambda: now[0])
+    assert cache.capture(lambda _: b'jpeg')[0]['reason'] == 'settings_unavailable'
+
+    cache.observe_settings(settings(now[0], camera=True, consent=False))
+    assert cache.capture(lambda _: b'jpeg')[0]['reason'] == 'cloud_consent_required'
+
+    cache.observe_settings(settings(now[0], camera=False, consent=True))
+    assert cache.capture(lambda _: b'jpeg')[0]['reason'] == 'camera_disabled'
+
+    now[0] = 101.0
+    cache.observe_settings(settings(now[0], camera=True, consent=True))
+    assert cache.capture(lambda _: b'jpeg')[0]['reason'] == 'camera_frame_unavailable'
+
+    now[0] = 140.0
+    assert cache.capture(lambda _: b'jpeg')[0]['reason'] == 'settings_stale'
+
+    cache.enabled = False
+    assert cache.capture(lambda _: b'jpeg')[0]['reason'] == 'scene_images_disabled'
+
+
+def test_ros_speech_scene_logs_warning_when_encoding_fails():
+    from contextlib import nullcontext
+    from threading import Event, RLock
+    from malbut_agent_server.speech_scene import RosSpeechScene
+
+    warnings = []
+    source = object.__new__(RosSpeechScene)
+    source.node = SimpleNamespace(
+        count_publishers=lambda _: 1,
+        get_logger=lambda: SimpleNamespace(warning=warnings.append),
+    )
+    source.missions = None
+    source._lock = RLock()
+    source._sample_lock = RLock()
+    source._closed = Event()
+    source._sensor_window = nullcontext
+    source._images = LatestScene(cloud_settings_required=False)
+    source._images.observe_image('bad-frame', 100.0, 0.0)
+    source._encode = lambda _: (_ for _ in ()).throw(ValueError('unsupported encoding'))
+
+    meta, image = source._image_snapshot()
+    assert image is None and meta['image']['reason'] == 'encoding_failed'
+    assert warnings
+    assert 'speech_scene_encode_failed: ValueError: unsupported encoding' in warnings[0]

@@ -14,7 +14,8 @@ from test_speech_dialogue import RuntimeFactory, collect
 
 
 @pytest.mark.parametrize('text', [
-    '앞에 뭐가 보여?', '지금 카메라 화면 확인해줘', '어? 저 뭐니?',
+    '앞에 뭐가 보여?', '앞에 봐', '앞 봐', '앞 좀 봐줘',
+    '지금 카메라 화면 확인해줘', '어? 저 뭐니?',
     '저게 뭐야?', '이거 무엇인지 알려줘', '주변에 무엇이 있어?', '이것 좀 봐줘',
 ])
 def test_explicit_view_questions(text):

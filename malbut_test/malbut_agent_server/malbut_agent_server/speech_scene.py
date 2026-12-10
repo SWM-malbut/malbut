@@ -18,7 +18,7 @@ MAX_JPEG_BYTES = 256 * 1024
 SCENE_INPUT_TIMEOUT_S = 1.0
 _TURN_IMAGE_PATTERN = re.compile(
     r'카메라|화면|사진|영상|보여|보이|봐줘|봐봐|보세요|살펴|둘러|'
-    r'눈앞|앞에|뒤에|옆에|왼쪽|오른쪽|주변|근처|어디야|어디에|어디있|'
+    r'눈앞|앞에|앞(?:좀)?봐|뒤에|옆에|왼쪽|오른쪽|주변|근처|어디야|어디에|어디있|'
     r'여기(?!까지)|저기|거기|이쪽|저쪽|그쪽|누구|사람|불켜|불꺼|문열|문닫|'
     r'장애물|물건|놓여|어지러|깨끗|무슨색|표정|생겼|'
     r'(?:지금|입은|입고|옷|얼굴|머리|방|벽|바닥|하늘|앞|옆|뒤|여기|저기|이거|저거|이것|저것).*색깔|'
@@ -37,7 +37,7 @@ _NON_VISUAL_PAST_PATROL_PATTERN = re.compile(
 )
 _LIVE_ROBOT_MOTION_OR_VIEW_PATTERN = re.compile(
     r'이동|움직(?!임)|앞으로|뒤로|후진|왼쪽|오른쪽|회전|돌아줘|돌려|따라와|비켜|'
-    r'눈앞|앞에|뒤에|옆에|주변|장애물|표정|생겼|입은|옷'
+    r'눈앞|앞에|앞(?:좀)?봐|뒤에|옆에|주변|장애물|표정|생겼|입은|옷'
 )
 
 
@@ -129,25 +129,51 @@ class LatestScene:
         """Camera/cloud consent is independent of the fall-monitor enabled switch."""
         now = self.clock()
         checked = message.server_checked_at
-        valid = (message.check_state == 'confirmed'
-                 and math.isfinite(checked) and 0 <= now - checked <= MAX_SETTINGS_AGE_S
-                 and bool(message.camera_enabled) and bool(message.cloud_consent))
+        fresh_checked = math.isfinite(checked) and 0 <= now - checked <= MAX_SETTINGS_AGE_S
+        confirmed = message.check_state == 'confirmed' and fresh_checked
+        camera_on = bool(message.camera_enabled)
+        consent_on = bool(message.cloud_consent)
+        valid = confirmed and camera_on and consent_on
+        if valid:
+            block_reason = None
+        elif not confirmed:
+            block_reason = 'settings_unavailable'
+        elif not camera_on:
+            block_reason = 'camera_disabled'
+        else:
+            block_reason = 'cloud_consent_required'
         with self._lock:
             if self._permission is not None and valid:
-                previous_valid, previous_checked = self._permission
-                if checked < previous_checked or (checked == previous_checked and not previous_valid):
+                previous_valid, previous_checked, _ = self._permission
+                if checked < previous_checked or (
+                    checked == previous_checked and not previous_valid
+                ):
                     return  # A replay must not undo an observed OFF/failed check.
             previous = self._permitted(now)
-            self._permission = (valid, checked)
+            self._permission = (valid, checked, block_reason)
             if not valid or previous != valid:
                 self._epoch += 1
                 self._frame = None
 
-    def _permitted(self, now):
+    def _unavailability_reason(self, now):
+        if not self.enabled:
+            return 'scene_images_disabled'
         if self._permission is None:
-            return self.enabled and not self.required
-        return (self.enabled and self._permission[0]
-                and 0 <= now - self._permission[1] <= MAX_SETTINGS_AGE_S)
+            return 'settings_unavailable' if self.required else None
+        valid, checked, block_reason = self._permission
+        if not valid:
+            return block_reason or 'settings_unavailable'
+        if not (0 <= now - checked <= MAX_SETTINGS_AGE_S):
+            return 'settings_stale'
+        return None
+
+    def _permitted(self, now):
+        return self._unavailability_reason(now) is None
+
+    def unavailability_reason(self):
+        """Return why image capture is currently blocked, or None when permitted."""
+        with self._lock:
+            return self._unavailability_reason(self.clock())
 
     def permitted(self):
         """Check permission before subscribing to the camera for a turn."""
@@ -175,8 +201,11 @@ class LatestScene:
         """Freeze this turn's image; retries may reuse it but never silently recapture."""
         with self._lock:
             frame = self._frame
-            if frame is None or not self._permitted(self.clock()):
-                return {'available': False, 'reason': 'camera_or_consent_unavailable'}, None
+            reason = self._unavailability_reason(self.clock())
+            if reason is not None:
+                return {'available': False, 'reason': reason}, None
+            if frame is None:
+                return {'available': False, 'reason': 'camera_frame_unavailable'}, None
         raw, received, stamp, epoch, initial_age = frame
 
         def allowed():
@@ -389,16 +418,27 @@ class RosSpeechScene:
         return PendingTurnScene(self._image_snapshot)
 
     def _image_snapshot(self):
+        def _encode_logged(raw):
+            try:
+                return self._encode(raw)
+            except Exception as exc:
+                get_logger = getattr(self.node, 'get_logger', None)
+                if callable(get_logger):
+                    get_logger().warning(
+                        f'speech_scene_encode_failed: {type(exc).__name__}: {exc}'
+                    )
+                raise
+
         with self._sample_lock:
             if self._closed.is_set():
                 return {'image': {'available': False, 'reason': 'scene_closed'}}, None
             with self._sensor_window():
-                metadata, image = self._images.capture(self._encode)
+                metadata, image = self._images.capture(_encode_logged)
         return {'image': metadata}, image
 
     def snapshot(self, *, defer_image=False, include_image=True):
         """Bound sensor startup to one second off the ROS thread, then unsubscribe."""
-        scene = {'image': {'available': False, 'reason': 'camera_or_consent_unavailable'},
+        scene = {'image': {'available': False, 'reason': 'scene_closed'},
                  'map': None, 'pose': None, 'missions': None}
         attachment = None
         with self._sample_lock:
