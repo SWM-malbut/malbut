@@ -11,4 +11,5 @@
     fuse_model: false
     image_reliability: 2  # sensor-data BEST_EFFORT, queue depth 1 upstream
     opencv_num_threads: 4
-    # All object classes are published; downstream consumers choose classes.
+    classes: [0]  # COCO person
+    max_fps: 10.0
