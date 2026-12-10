@@ -57,15 +57,24 @@ case "${MALBUT_BUILD_SPEECH:-1}" in
       /usr/bin/python3 - "$bridge_library" "$robot_source_dir/malbut_stt/malbut_stt/cpp_transcription.py" <<'PY'
 import ctypes, pathlib, re, sys
 library_path, adapter_path = sys.argv[1], sys.argv[2]
-expected = int(re.search(r'mb_whisper_abi_version\(\) != (\d+)', pathlib.Path(adapter_path).read_text()).group(1))
+source = pathlib.Path(adapter_path).read_text()
+tuple_match = re.search(r'if abi not in \(([^)]+)\):', source)
+if tuple_match:
+    expected = tuple(int(v.strip()) for v in tuple_match.group(1).split(',') if v.strip())
+else:
+    single_match = re.search(r'mb_whisper_abi_version\(\) != (\d+)', source)
+    if not single_match:
+        raise SystemExit(f"Cannot determine expected whisper bridge ABI from {adapter_path}.")
+    expected = (int(single_match.group(1)),)
 try:
     library = ctypes.CDLL(library_path)
     library.mb_whisper_abi_version.restype = ctypes.c_int
     actual = library.mb_whisper_abi_version()
 except (OSError, AttributeError) as error:
     raise SystemExit(f"Cached speech bridge cannot be checked ({error}); rebuild it: MALBUT_BUILD_SPEECH=1")
-if actual != expected:
-    raise SystemExit(f"Cached speech bridge is ABI {actual}, malbut_stt needs ABI {expected}. "
+if actual not in expected:
+    expected_label = '/'.join(str(v) for v in expected)
+    raise SystemExit(f"Cached speech bridge is ABI {actual}, malbut_stt needs ABI {expected_label}. "
                      "Run build.sh once with MALBUT_BUILD_SPEECH=1 (needs cmake, nvcc; see setup.sh).")
 print(f"Cached speech bridge ABI {actual} matches malbut_stt.")
 PY

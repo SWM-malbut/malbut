@@ -155,6 +155,10 @@ class SystemManagerNode(Node):
             prepared_capabilities=self.declare_parameter(
                 'prepared_capabilities', ['']).value,
         )
+        self._executor_bridge.prewarm(
+            manifest for manifest in self._registry.all()
+            if manifest.capability_id not in self._disabled_capabilities
+        )
         self._speech = SpeechCoordinator(
             self, lock=self._effects_lock, state=self._state,
             mission_for_goal=self._executor_bridge.mission_for_goal,

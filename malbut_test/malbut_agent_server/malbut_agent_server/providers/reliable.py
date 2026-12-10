@@ -431,6 +431,13 @@ class ReliableProvider(AgentProvider):
             circuit.consecutive_failures = 0
             circuit.opened_at = None
 
+    def _release_half_open(self, provider_index: int) -> None:
+        """Return a cancelled HALF_OPEN probe to OPEN so future turns can retry."""
+        with self._circuit_lock:
+            circuit = self._circuits[provider_index]
+            if circuit.state is CircuitState.HALF_OPEN:
+                circuit.state = CircuitState.OPEN
+
     def _record_failure(
         self,
         provider_index: int,
@@ -649,20 +656,24 @@ class ReliableProvider(AgentProvider):
             if attempted and not claim_retry(MODEL_RETRY_NOTICE):
                 break
             attempted = True
-            result, failure = self._complete_one(
-                provider,
-                request,
-                memories,
-                conversation_turns,
-                tools,
-                conversation_summary,
-                deadline,
-                memory_context,
-                weather_context,
-                attempt_metrics,
-                attempt_timeout=effective_attempt_timeout,
-                allow_retries=not suppress,
-            )
+            try:
+                result, failure = self._complete_one(
+                    provider,
+                    request,
+                    memories,
+                    conversation_turns,
+                    tools,
+                    conversation_summary,
+                    deadline,
+                    memory_context,
+                    weather_context,
+                    attempt_metrics,
+                    attempt_timeout=effective_attempt_timeout,
+                    allow_retries=not suppress,
+                )
+            except CancelledError:
+                self._release_half_open(index)
+                raise
             if result is not None:
                 self._record_success(index)
                 elapsed_ms = max(

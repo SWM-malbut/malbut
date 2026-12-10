@@ -84,20 +84,47 @@ T read_value(const std::uint8_t * point, std::uint32_t offset)
   return value;
 }
 
-std::uint32_t read_scan_index(
+std::optional<std::size_t> point_field_size(std::uint8_t datatype)
+{
+  using sensor_msgs::msg::PointField;
+  switch (datatype) {
+    case PointField::INT32:
+      return sizeof(std::int32_t);
+    case PointField::UINT32:
+      return sizeof(std::uint32_t);
+    case PointField::FLOAT32:
+      return sizeof(float);
+    default:
+      return std::nullopt;
+  }
+}
+
+std::optional<std::uint32_t> read_scan_index(
   const std::uint8_t * point,
   const sensor_msgs::msg::PointField & field)
 {
   using sensor_msgs::msg::PointField;
   switch (field.datatype) {
-    case PointField::INT32:
-      return static_cast<std::uint32_t>(read_value<std::int32_t>(point, field.offset));
+    case PointField::INT32: {
+      const auto value = read_value<std::int32_t>(point, field.offset);
+      if (value < 0) {
+        return std::nullopt;
+      }
+      return static_cast<std::uint32_t>(value);
+    }
     case PointField::UINT32:
       return read_value<std::uint32_t>(point, field.offset);
-    case PointField::FLOAT32:
-      return static_cast<std::uint32_t>(read_value<float>(point, field.offset));
+    case PointField::FLOAT32: {
+      const auto value = read_value<float>(point, field.offset);
+      if (!std::isfinite(value) || value < 0.0f ||
+        static_cast<double>(value) > static_cast<double>(std::numeric_limits<std::uint32_t>::max()))
+      {
+        return std::nullopt;
+      }
+      return static_cast<std::uint32_t>(value);
+    }
     default:
-      throw std::runtime_error("unsupported laser_geometry index datatype");
+      return std::nullopt;
   }
 }
 }  // namespace
@@ -220,11 +247,15 @@ private:
     if (occupied_threshold_ < 0 || occupied_threshold_ > 100) {
       throw std::invalid_argument("static_occupied_threshold must be in [0, 100]");
     }
-    if (exclusion_radius_m_ < 0.0 || cluster_gap_m_ <= 0.0 ||
-      minimum_cluster_points_ <= 0 || minimum_density_ <= 0.0 ||
+    if (!std::isfinite(exclusion_radius_m_) || exclusion_radius_m_ < 0.0 ||
+      !std::isfinite(cluster_gap_m_) || cluster_gap_m_ <= 0.0 ||
+      minimum_cluster_points_ <= 0 ||
+      !std::isfinite(minimum_density_) || minimum_density_ <= 0.0 ||
       maximum_cluster_points_ < minimum_cluster_points_ ||
-      maximum_cluster_extent_m_ <= 0.0 || maximum_range_m_ < 0.0 ||
-      maximum_clusters_ < 0 || transform_queue_timeout_s_ <= 0.0)
+      !std::isfinite(maximum_cluster_extent_m_) || maximum_cluster_extent_m_ <= 0.0 ||
+      !std::isfinite(maximum_range_m_) || maximum_range_m_ < 0.0 ||
+      maximum_clusters_ < 0 ||
+      !std::isfinite(transform_queue_timeout_s_) || transform_queue_timeout_s_ <= 0.0)
     {
       throw std::invalid_argument("invalid foreground clustering parameters");
     }
@@ -235,10 +266,18 @@ private:
     if (!processing_enabled_) {
       return;
     }
+    const auto max_cv_dim = static_cast<std::uint32_t>(std::numeric_limits<int>::max());
+    const auto & origin_pos = message->info.origin.position;
+    const auto & origin_ori = message->info.origin.orientation;
     const auto expected_size =
       static_cast<std::size_t>(message->info.width) * message->info.height;
-    if (message->header.frame_id != global_frame_ || message->info.resolution <= 0.0 ||
+    if (message->header.frame_id != global_frame_ ||
+      !std::isfinite(message->info.resolution) || message->info.resolution <= 0.0 ||
+      !std::isfinite(origin_pos.x) || !std::isfinite(origin_pos.y) ||
+      !std::isfinite(origin_ori.x) || !std::isfinite(origin_ori.y) ||
+      !std::isfinite(origin_ori.z) || !std::isfinite(origin_ori.w) ||
       message->info.width == 0U || message->info.height == 0U ||
+      message->info.width > max_cv_dim || message->info.height > max_cv_dim ||
       message->data.size() != expected_size)
     {
       RCLCPP_WARN(
@@ -308,18 +347,24 @@ private:
 
   std::optional<float> static_clearance(float world_x, float world_y) const
   {
+    if (!std::isfinite(world_x) || !std::isfinite(world_y)) {
+      return std::nullopt;
+    }
     const double offset_x = static_cast<double>(world_x) - map_origin_x_;
     const double offset_y = static_cast<double>(world_y) - map_origin_y_;
     const double local_x = map_origin_cos_ * offset_x + map_origin_sin_ * offset_y;
     const double local_y = -map_origin_sin_ * offset_x + map_origin_cos_ * offset_y;
-    const auto cell_x = static_cast<std::int64_t>(std::floor(local_x / map_resolution_));
-    const auto cell_y = static_cast<std::int64_t>(std::floor(local_y / map_resolution_));
-    if (cell_x < 0 || cell_y < 0 ||
-      cell_x >= static_cast<std::int64_t>(map_width_) ||
-      cell_y >= static_cast<std::int64_t>(map_height_))
+    const double grid_x = std::floor(local_x / map_resolution_);
+    const double grid_y = std::floor(local_y / map_resolution_);
+    if (!std::isfinite(grid_x) || !std::isfinite(grid_y) ||
+      grid_x < 0.0 || grid_y < 0.0 ||
+      grid_x >= static_cast<double>(map_width_) ||
+      grid_y >= static_cast<double>(map_height_))
     {
       return std::nullopt;
     }
+    const auto cell_x = static_cast<std::int64_t>(grid_x);
+    const auto cell_y = static_cast<std::int64_t>(grid_y);
     const auto index = static_cast<std::size_t>(cell_y) * map_width_ + cell_x;
     if (!known_[index]) {
       return std::nullopt;
@@ -391,25 +436,46 @@ private:
     const auto * x_field = find_field(cloud, "x");
     const auto * y_field = find_field(cloud, "y");
     const auto * index_field = find_field(cloud, "index");
+    const std::optional<std::size_t> index_size =
+      index_field == nullptr ? std::nullopt : point_field_size(index_field->datatype);
     if (x_field == nullptr || y_field == nullptr || index_field == nullptr ||
+      !index_size.has_value() ||
       x_field->datatype != sensor_msgs::msg::PointField::FLOAT32 ||
-      y_field->datatype != sensor_msgs::msg::PointField::FLOAT32)
+      y_field->datatype != sensor_msgs::msg::PointField::FLOAT32 ||
+      cloud.point_step == 0U ||
+      static_cast<std::size_t>(x_field->offset) + sizeof(float) > cloud.point_step ||
+      static_cast<std::size_t>(y_field->offset) + sizeof(float) > cloud.point_step ||
+      static_cast<std::size_t>(index_field->offset) + *index_size > cloud.point_step)
     {
       RCLCPP_ERROR_THROTTLE(
         get_logger(), *get_clock(), 5000,
-        "laser_geometry output is missing x, y, or index fields");
+        "laser_geometry output is missing valid x, y, or index fields");
+      return;
+    }
+
+    const auto point_count = static_cast<std::size_t>(cloud.width) * cloud.height;
+    if (point_count > cloud.data.size() / cloud.point_step) {
+      RCLCPP_ERROR_THROTTLE(
+        get_logger(), *get_clock(), 5000,
+        "laser_geometry point cloud buffer is truncated");
       return;
     }
 
     std::vector<PointGroup> groups;
     PointGroup current;
-    const auto point_count = static_cast<std::size_t>(cloud.width) * cloud.height;
     for (std::size_t cloud_index = 0; cloud_index < point_count; ++cloud_index) {
       const auto * bytes = cloud.data.data() + cloud_index * cloud.point_step;
-      PointWithIndex point{
-        read_value<float>(bytes, x_field->offset),
-        read_value<float>(bytes, y_field->offset),
-        read_scan_index(bytes, *index_field)};
+      const float px = read_value<float>(bytes, x_field->offset);
+      const float py = read_value<float>(bytes, y_field->offset);
+      const auto scan_index = read_scan_index(bytes, *index_field);
+      if (!std::isfinite(px) || !std::isfinite(py) || !scan_index.has_value()) {
+        if (!current.points.empty()) {
+          groups.push_back(std::move(current));
+          current = PointGroup{};
+        }
+        continue;
+      }
+      PointWithIndex point{px, py, *scan_index};
       const auto clearance = static_clearance(point.x, point.y);
       if (!clearance.has_value() || *clearance <= exclusion_radius_m_) {
         if (!current.points.empty()) {
@@ -519,7 +585,9 @@ private:
     }
     const double extent = std::hypot(maximum_x - minimum_x, maximum_y - minimum_y);
     const double density = static_cast<double>(count) / std::max(extent, 0.05);
-    if (extent > maximum_cluster_extent_m_ || density < minimum_density_) {
+    if (!std::isfinite(extent) || !std::isfinite(density) ||
+      extent > maximum_cluster_extent_m_ || density < minimum_density_)
+    {
       return std::nullopt;
     }
     malbut_interfaces::msg::LidarCluster cluster;

@@ -587,7 +587,6 @@ export async function updateDeviceHeartbeat(input: {
   detectorHealthy?: boolean;
 }) {
   await ensureDeviceState(input.deviceId);
-  const current = await getDeviceSettings(input.deviceId);
   const [p2pSession, storageSession] = await Promise.all([
     getActiveMediaSession(input.deviceId, "p2p"),
     getActiveMediaSession(input.deviceId, "storage"),

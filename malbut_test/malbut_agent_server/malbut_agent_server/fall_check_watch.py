@@ -7,6 +7,7 @@ seconds counts as ended, as on the web panel.
 """
 
 import json
+import re
 from threading import Lock
 import time
 
@@ -31,6 +32,12 @@ VOICE_TOPIC = '/malbut/falls/check/voice'
 VOICE_KINDS = ('help', 'stop')
 HELP_WORDS = ('도와줘', '도와주세요', '도와달', '살려', '구급차', '119', '도움이필요',
               '못일어나', '일으켜', '다쳤', '아파', '아프')
+_NEGATED_HELP_RE = re.compile(
+    r'(?:^|[\s,.!?])안\s*(?:아파|아프|다쳤)'
+    r'|(?:아프|다치)지(?:는|도)?\s*않'
+    r'|(?:아프|다치)진\s*않'
+    r'|도움(?:이)?\s*필요\s*(?:없|하지\s*않|치\s*않)'
+)
 # "그만/멈춰" ranks above the fall check, like 직접 움직이기 (the user, 2026-10-13).
 STOP_WORDS = ('그만', '멈춰', '멈춰줘', '정지', '스톱', '취소', '하지마')
 
@@ -88,7 +95,8 @@ def asks_for_help(text):
     """Return True for a spoken request for help ("도와줘", "살려줘", "아파요", …)."""
     if not isinstance(text, str):
         return False
-    normalized = ''.join(text.split()).replace('아파트', '')
+    cleaned = _NEGATED_HELP_RE.sub(' ', text)
+    normalized = ''.join(cleaned.split()).replace('아파트', '')
     return any(word in normalized for word in HELP_WORDS)
 
 

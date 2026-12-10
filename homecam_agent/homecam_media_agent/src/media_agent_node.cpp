@@ -781,14 +781,19 @@ private:
   void send_queued_frame(QueuedEncodedFrame queued, const bool storage)
   {
     if (shutting_down_.load()) {return;}
-    const bool allowed = storage ?
-      media_generation_allows_io(
-      storage_transport_generation_.load(), queued.generation,
-      media_permitted_.load()) :
-      media_generation_allows_io(
-      active_transport_generation_.load(), queued.generation,
-      media_permitted_.load());
-    if (!allowed) {return;}
+    const auto is_frame_allowed = [&]() {
+      if (storage) {
+        return queued.generation == storage_generation_.load() &&
+               media_generation_allows_io(
+                 storage_transport_generation_.load(), queued.generation,
+                 media_permitted_.load());
+      }
+      return queued.generation == session_generation_.load() &&
+             media_generation_allows_io(
+               active_transport_generation_.load(), queued.generation,
+               media_permitted_.load());
+    };
+    if (!is_frame_allowed()) {return;}
 
     KvsTransport * const target =
       storage ? storage_transport_.get() : transport_.get();
@@ -799,14 +804,7 @@ private:
     {
       std::lock_guard<std::mutex> lock(target_mutex);
       if (shutting_down_.load()) {return;}
-      const bool still_allowed = storage ?
-        media_generation_allows_io(
-        storage_transport_generation_.load(), queued.generation,
-        media_permitted_.load()) :
-        media_generation_allows_io(
-        active_transport_generation_.load(), queued.generation,
-        media_permitted_.load());
-      if (!still_allowed) {return;}
+      if (!is_frame_allowed()) {return;}
       accepted = queued.video ?
         target->push_h264(queued.frame, &error) :
         target->push_opus(queued.frame, &error);
@@ -1846,7 +1844,18 @@ private:
                 if (outcome.success) {
                   outcome.transport_started_at =
                   std::chrono::steady_clock::now();
-                  transport_generation->store(request_generation);
+                  if (
+                    !shutting_down->load() && media_permitted->load() &&
+                    request_generation == desired_generation->load())
+                  {
+                    transport_generation->store(request_generation);
+                  } else {
+                    transport->stop();
+                    transport_generation->store(0U);
+                    outcome.success = false;
+                    outcome.error =
+                    "storage session cancelled while signaling connected";
+                  }
                 }
               }
             }
@@ -2068,6 +2077,7 @@ private:
     }
     if (
       storage_session_id_.empty() || restart_required ||
+      storage_transport_generation_.load() != storage_generation_.load() ||
       storage_session_refresh_due(age_ms, refresh_age_ms) ||
       storage_session_hard_expired(age_ms, hard_age_ms) ||
       session_lease_expired(
@@ -2535,10 +2545,16 @@ private:
       // Invalidate both outbound frames and inbound PTT before changing any
       // pipeline. A session worker can only re-enable I/O for this generation.
       session_generation_.fetch_add(1U);
+      if (p2p_sender_) {
+        p2p_sender_->clear();
+      }
     }
     if (storage_state_changed) {
       storage_generation_.fetch_add(1U);
       storage_transport_generation_.store(0U);
+      if (storage_sender_) {
+        storage_sender_->clear();
+      }
       if (!storage_session_id_.empty()) {
         storage_session_expires_at_ms_ = 0;
       }

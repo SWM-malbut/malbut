@@ -87,6 +87,14 @@ class MissionExecutor:
         self._clients: dict[tuple[str, str, str], Any] = {}
         self._runs: dict[str, _Execution] = {}
 
+    def prewarm(self, manifests) -> None:
+        """Create downstream and preparation clients at boot so DDS discovery finishes early."""
+        for manifest in manifests:
+            self._client_for_manifest(manifest)
+            if (self._prepare_prefix
+                    and manifest.capability_id in self._prepared_capabilities):
+                self._prepare_client_for(manifest.capability_id)
+
     def start(self, mission: MissionRecord, request_message: Any) -> None:
         """Dispatch a fresh downstream generation for a mission."""
         mission.generation += 1
@@ -116,14 +124,19 @@ class MissionExecutor:
             return
         self._dispatch(execution, request_message)
 
-    def _prepare(self, execution, capability, request):
-        try:
+    def _prepare_client_for(self, capability: str):
+        with self._lock:
             client = self._prepare_clients.get(capability)
             if client is None:
                 client = self._node.create_client(
                     Trigger, self._prepare_prefix.rstrip('/') + '/' + capability,
                     callback_group=self._callback_group)
                 self._prepare_clients[capability] = client
+            return client
+
+    def _prepare(self, execution, capability, request):
+        try:
+            client = self._prepare_client_for(capability)
             if not client.service_is_ready():
                 raise RuntimeError('dependency preparation service is unavailable')
             with self._lock:
@@ -297,7 +310,9 @@ class MissionExecutor:
         self._prepare_clients.clear()
 
     def _client_for(self, mission: MissionRecord):
-        manifest = mission.capability
+        return self._client_for_manifest(mission.capability)
+
+    def _client_for_manifest(self, manifest):
         key = (
             manifest.command_kind.value,
             manifest.command_name,
