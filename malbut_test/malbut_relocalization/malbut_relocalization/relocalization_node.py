@@ -29,8 +29,11 @@ from nav_msgs.msg import OccupancyGrid
 import rclpy
 from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
-from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
+from rclpy.executors import (
+    ExternalShutdownException, MultiThreadedExecutor, SingleThreadedExecutor,
+)
 from rclpy.node import Node
+from rclpy.parameter import Parameter as RosParameter
 from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
 from rcl_interfaces.srv import GetParameters, SetParametersAtomically
 from rclpy.qos import (
@@ -56,6 +59,8 @@ SCAN_MAX_AGE_S = 2.0
 FULL_TURN_RAD = 2.0 * math.pi
 SPIN_WAIT_S = 2.0
 RESTORE_TIMEOUT_S = 5.0
+CANCEL_RESTORE_TIMEOUT_S = 2.0
+APPLY_RECHECK_S = 0.4
 
 
 class RelocalizationError(RuntimeError):
@@ -222,7 +227,18 @@ class Relocalization(Node):
         self._callback_group = group
         self._scan_subscription = None
         self.tf = Buffer()
-        self.tf_listener = TransformListener(self.tf, self)
+        # Keep 33-40 Hz /tf traffic off the multi-threaded executor.
+        self._tf_node = Node(
+            f'{self.get_name()}_tf', context=self.context, namespace=self.get_namespace(),
+            use_global_arguments=False, start_parameter_services=False, enable_rosout=False,
+            parameter_overrides=[RosParameter(
+                'use_sim_time', value=self.get_parameter('use_sim_time').value)])
+        self.tf_listener = TransformListener(self.tf, self._tf_node)
+        self._tf_executor = SingleThreadedExecutor(context=self.context)
+        self._tf_executor.add_node(self._tf_node)
+        self._tf_thread = threading.Thread(
+            target=self._spin_tf, name='relocalization_tf', daemon=True)
+        self._tf_thread.start()
         self.client = self.create_client(GetState, '/amcl/get_state', callback_group=group)
         self.global_localization = self.create_client(
             Empty, '/reinitialize_global_localization', callback_group=group)
@@ -449,6 +465,7 @@ class Relocalization(Node):
         restored_estimate = None
         seeded = None
         located = None
+        canceled = False
         try:
             # Set both limits together. Even a lost response needs restoration:
             # the server may already have reset its particle filter.
@@ -463,6 +480,9 @@ class Relocalization(Node):
                 restored_pose = current[1]
                 restored_estimate = current
                 located = (*located[:2], current, *located[3:])
+        except Canceled:
+            canceled = True
+            raise
         finally:
             # Cancellation during a running search also keeps the last live
             # estimate, but a reset before seeding must not replace the seed.
@@ -472,19 +492,29 @@ class Relocalization(Node):
                 if current is not None:
                     restored_pose = current[1]
                     restored_estimate = current
-            cleanup = time.monotonic() + RESTORE_TIMEOUT_S
-            self._set_particle_limits(original, None, cleanup)
-            if restored_pose is not None:
-                if restored_estimate is not None:
-                    # Canceling Spin stops commands, but odometry can still advance
-                    # while the smoother brakes and AMCL resets its particle filter.
-                    x, y, yaw = self._pose_at(restored_estimate, Time(), cleanup)
-                    restored_pose = {**restored_pose, 'x': x, 'y': y, 'yaw': yaw}
-                # Humble resets its filter when limits change. Preserve AMCL's
-                # own pose AND uncertainty, never manufacture a fitted pose.
-                restored = self._apply(None, restored_pose, cleanup)
-                if located is not None:
-                    located = (*located[:2], restored, *located[3:])
+            closing = getattr(self, '_closing', None)
+            canceling = (canceled or handle.is_cancel_requested
+                         or (closing is not None and closing.is_set()))
+            restore_timeout = CANCEL_RESTORE_TIMEOUT_S if canceling else RESTORE_TIMEOUT_S
+            cleanup = time.monotonic() + restore_timeout
+            try:
+                self._set_particle_limits(original, None, cleanup)
+                if restored_pose is not None:
+                    if restored_estimate is not None:
+                        # Canceling Spin stops commands, but odometry can still advance
+                        # while the smoother brakes and AMCL resets its particle filter.
+                        x, y, yaw = self._pose_at(restored_estimate, Time(), cleanup)
+                        restored_pose = {**restored_pose, 'x': x, 'y': y, 'yaw': yaw}
+                    # Humble resets its filter when limits change. Preserve AMCL's
+                    # own pose AND uncertainty, never manufacture a fitted pose.
+                    restored = self._apply(None, restored_pose, cleanup)
+                    if located is not None:
+                        located = (*located[:2], restored, *located[3:])
+            except RelocalizationError as error:
+                if not canceling:
+                    raise
+                self.get_logger().warning(
+                    f'Relocalization restore did not finish before cancel deadline: {error}')
         # The restored filter needs fresh updates before it can be trusted.
         # _execute confirms its final geometry and stability before reporting success.
         return located
@@ -659,25 +689,50 @@ class Relocalization(Node):
             return 'no recent LiDAR scan'
         return ''
 
-    def _apply(self, handle, pose, deadline):
-        """Send one initial pose and return AMCL's first estimate from it."""
-        sent = time.monotonic()
+    def _publish_initial_pose(self, pose):
         stamp = self.get_clock().now()
         with self.lock:
             self.latest = None
             self.initial_stamp = stamp.nanoseconds
             self._own_pose_stamps.append(stamp.nanoseconds)
         self.publisher.publish(pose_message(pose, stamp.to_msg()))
+
+    def _apply(self, handle, pose, deadline):
+        """Send one initial pose and return AMCL's first estimate from it."""
+        sent = time.monotonic()
+        self._publish_initial_pose(pose)
+        last_probe = sent
+        rechecked = None
+        probes = 0
         while True:
             self._check(handle)
             with self.lock:
                 estimate = self.estimate
             # AMCL publishes once after every initial pose, even when stationary.
-            if estimate is not None and estimate[0] > sent and accepts(estimate[1], pose):
-                return estimate
-            if time.monotonic() >= deadline:
+            # If that one best-effort pose is dropped, or AMCL's resampled cluster
+            # shifts beyond accepts() on a mismatched seed, confirm via a no-motion
+            # update after a brief settling window instead of stalling until timeout.
+            if estimate is not None and estimate[0] > sent:
+                if accepts(estimate[1], pose):
+                    return estimate
+                if rechecked is not None and estimate[0] > rechecked:
+                    self.get_logger().info(
+                        'AMCL pose after /initialpose moved outside expected spread; '
+                        'continuing with confirmed AMCL estimate')
+                    return estimate
+            now = time.monotonic()
+            if now >= deadline:
                 raise RelocalizationError('AMCL did not report the corrected pose in time',
                                           'timeout')
+            if now - last_probe >= APPLY_RECHECK_S:
+                probes += 1
+                if probes % 2 == 0 and (estimate is None or estimate[0] <= sent):
+                    # AMCL's /initialpose subscriber is best-effort; resend if silent.
+                    self._publish_initial_pose(pose)
+                if rechecked is None:
+                    rechecked = time.monotonic()
+                self._call(self.nomotion_update, 'update', deadline, handle)
+                last_probe = time.monotonic()
             time.sleep(0.05)
 
     def _score(self, handle, estimate, deadline):
@@ -757,6 +812,9 @@ class Relocalization(Node):
         if message is None or not any(value == 0 for value in message.data):
             raise RelocalizationError(
                 'selected map has no known free cells for global localization')
+        if not any(value >= 65 for value in message.data):
+            raise RelocalizationError(
+                'selected map has no mapped walls for global localization')
         with self.lock:
             # A pose from the saved-position check is not a global-search result.
             self.estimate = None
@@ -907,6 +965,26 @@ class Relocalization(Node):
             self.saved_received = received
         except OSError as error:
             self.get_logger().error(f'Cannot save localization pose: {error}')
+
+    def _spin_tf(self):
+        try:
+            self._tf_executor.spin()
+        except Exception:
+            if self.context.ok():
+                raise
+
+    def destroy_node(self):
+        """Stop the private TF listener before destroying the main node."""
+        tf_executor = getattr(self, '_tf_executor', None)
+        if tf_executor is not None:
+            tf_executor.shutdown(timeout_sec=1.0)
+        tf_thread = getattr(self, '_tf_thread', None)
+        if tf_thread is not None:
+            tf_thread.join(timeout=1.0)
+        tf_node = getattr(self, '_tf_node', None)
+        if tf_node is not None:
+            tf_node.destroy_node()
+        return super().destroy_node()
 
 
 def main(args=None):

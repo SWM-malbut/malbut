@@ -937,3 +937,96 @@ def test_a_high_score_computed_after_the_deadline_is_not_success(monkeypatch, ro
     handle.abort.assert_called_once()
     handle.succeed.assert_not_called()
     assert node.particle_limits == (500, 3000)
+
+
+def test_apply_recovers_when_amcl_pose_exceeds_spread_and_falls_back_to_global_search(
+        monkeypatch, room):
+    """A shifted AMCL estimate after /initialpose must not stall AUTO before global search."""
+    node = _node(monkeypatch, room)
+    _ready(node, room)
+    _save(node, room, *WRONG_POSE)
+    original = node.amcl.initial_pose
+    shifted = (WRONG_POSE[0] + 2.0, WRONG_POSE[1], WRONG_POSE[2] + 1.4)
+
+    def shifted_initial_pose(message):
+        node.amcl.calls.append('initialpose')
+        if len(node.amcl.calls) == 1:
+            # First /initialpose resamples outside accepts() (3-sigma) on a stale seed.
+            node.amcl.estimate(*shifted)
+            return
+        original(message)
+
+    node.publisher.publish.side_effect = shifted_initial_pose
+    result = node._execute(_handle())
+    assert result.success and 'found by global search' in result.message
+    assert 'global' in node.amcl.calls
+    assert node.clock.now - 100.0 < 3.0
+
+
+def test_apply_retries_nomotion_when_initial_best_effort_pose_is_dropped(monkeypatch, room):
+    """If the single post-/initialpose /amcl_pose is dropped, a nomotion probe recovers."""
+    node = _node(monkeypatch, room)
+    _ready(node, room)
+    dropped = [False]
+
+    def drop_first(message):
+        node.amcl.calls.append('initialpose')
+        if not dropped[0]:
+            dropped[0] = True
+            return
+        pose = pose_record(message)
+        node.amcl.estimate(pose['x'], pose['y'], pose['yaw'])
+
+    def nomotion_republish(_request):
+        node.amcl.calls.append('nomotion')
+        node.amcl.estimate(*TRUE_POSE)
+        return _done(SimpleNamespace())
+
+    node.publisher.publish.side_effect = drop_first
+    node.nomotion_update.call_async = nomotion_republish
+    estimate = node._apply(_handle(), _pose(*TRUE_POSE), 105.0)
+    assert estimate[1]['x'] == pytest.approx(TRUE_POSE[0])
+    assert node.amcl.calls == ['initialpose', 'nomotion']
+    assert node.clock.now - 100.0 < 1.0
+
+
+def test_cancel_restore_is_bounded_below_manager_timeout_and_preserves_canceled_status(
+        monkeypatch, room):
+    """Cancel cleanup must finish well within 5 s and report CANCELED even if AMCL is silent."""
+    node = _node(monkeypatch, room)
+    _ready(node, room)
+    _save(node, room, *WRONG_POSE)
+    handle = _handle()
+
+    def silent_initial_pose(_message):
+        node.amcl.calls.append('initialpose')
+
+    node.publisher.publish.side_effect = silent_initial_pose
+    node.nomotion_update.call_async = lambda _: _done(SimpleNamespace())
+    normal_sleep = relocalization_node.time.sleep
+
+    def cancel_after_seed(seconds):
+        normal_sleep(seconds)
+        if node.clock.now >= 100.2:
+            handle.is_cancel_requested = True
+
+    monkeypatch.setattr(relocalization_node.time, 'sleep', cancel_after_seed)
+    node._execute(handle)
+    handle.canceled.assert_called_once()
+    handle.abort.assert_not_called()
+    assert node.particle_limits == (500, 3000)
+    assert node.clock.now - 100.0 < 3.0
+
+
+def test_global_search_rejects_a_map_without_mapped_walls(monkeypatch, room):
+    """Never scatter global AMCL particles across an all-free blank map."""
+    node = _node(monkeypatch, room)
+    _ready(node, room)
+    grid = room.grid()
+    grid.data = [0] * len(grid.data)
+    node._map(grid)
+    handle = _handle(Relocalize.Goal.GLOBAL_SEARCH)
+    result = node._execute(handle)
+    assert not result.success and 'no mapped walls' in result.message
+    handle.abort.assert_called_once()
+    assert 'global' not in node.amcl.calls and not node.spin.goals

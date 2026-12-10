@@ -26,8 +26,13 @@ import rclpy
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
 from rclpy.action import ActionClient
 from rclpy.clock import Clock, ClockType
-from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
+from rclpy.executors import (
+    ExternalShutdownException, MultiThreadedExecutor, SingleThreadedExecutor,
+)
 from rclpy.node import Node
+from rclpy.parameter import Parameter as RosParameter
+from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
+from rcl_interfaces.srv import GetParameters, SetParametersAtomically
 from rclpy.qos import DurabilityPolicy, QoSProfile
 from rclpy.signals import SignalHandlerOptions
 from rclpy.task import Future
@@ -55,6 +60,10 @@ SAVED_MAP_CAPABILITIES = frozenset(('patrol', 'relocalize'))
 SAVED_MAP_REQUIRED = '저장 지도를 선택해야 사용할 수 있습니다.'
 MAP_SWITCHING = '지도 전환이 끝난 뒤 다시 요청해 주세요.'
 MAPPING_GROUPS = frozenset(('motion', 'planning'))
+AMCL_LOCK_UPDATE_THRESHOLD = 1e9
+AMCL_DEFAULT_UPDATE_MIN_D = 0.05
+AMCL_DEFAULT_UPDATE_MIN_A = 0.1
+BLANK_INITIAL_COVARIANCE_DIAG = 1e-4
 
 # Depend on the function, not its BASE arbitration lock. In particular,
 # fall_confirmation and speech do not require a running navigation stack.
@@ -103,6 +112,38 @@ def required_modules(capabilities, mapping=False, configured=frozenset()):
     if mapping:
         needed.add('autoslam')
     return needed & configured
+
+
+def map_has_no_walls(map_file):
+    """Return True only when a readable Nav2 map image has zero occupied cells."""
+    if not map_file:
+        return False
+    try:
+        from PIL import Image
+        import yaml
+
+        path = Path(map_file).expanduser()
+        if not path.is_file():
+            return False
+        metadata = yaml.safe_load(path.read_text(encoding='utf-8'))
+        if not isinstance(metadata, dict):
+            return False
+        image = metadata.get('image')
+        occupied_thresh = metadata.get('occupied_thresh')
+        negate = metadata.get('negate', 0)
+        if (not isinstance(image, str) or not image
+                or not isinstance(occupied_thresh, (int, float))
+                or negate not in (0, 1)):
+            return False
+        image_path = Path(image)
+        if not image_path.is_absolute():
+            image_path = path.parent / image_path
+        with Image.open(image_path) as loaded:
+            lo, hi = loaded.convert('L').getextrema()
+        max_occ = (hi / 255.0) if negate else ((255 - lo) / 255.0)
+        return max_occ <= float(occupied_thresh)
+    except Exception:  # noqa: B902 - unreadable/mock map falls back to normal AMCL
+        return False
 
 
 class ProcessingRejected(RuntimeError):
@@ -207,7 +248,18 @@ class RuntimeControl(Node):
         self.create_subscription(PoseWithCovarianceStamped, '/amcl_pose', self._receive_pose,
                                  qos, callback_group=self.group)
         self.tf = Buffer()
-        self.listener = TransformListener(self.tf, self)
+        # Keep 33-40 Hz /tf traffic off the 8-thread executor to avoid idle CPU burn.
+        self._tf_node = Node(
+            f'{self.get_name()}_tf', context=self.context, namespace=self.get_namespace(),
+            use_global_arguments=False, start_parameter_services=False, enable_rosout=False,
+            parameter_overrides=[RosParameter(
+                'use_sim_time', value=self.get_parameter('use_sim_time').value)])
+        self.listener = TransformListener(self.tf, self._tf_node)
+        self._tf_executor = SingleThreadedExecutor(context=self.context)
+        self._tf_executor.add_node(self._tf_node)
+        self._tf_thread = threading.Thread(
+            target=self._spin_tf, name='runtime_control_tf', daemon=True)
+        self._tf_thread.start()
         self._managers = {
             name: self.create_client(ManageLifecycleNodes, service, callback_group=self.group)
             for name, service in GROUPS.items()
@@ -226,6 +278,13 @@ class RuntimeControl(Node):
             LoadMap, '/map_server/load_map', callback_group=self.group)
         self._initial_pose = self.create_client(
             SetInitialPose, '/set_initial_pose', callback_group=self.group)
+        self._amcl_param_reader = self.create_client(
+            GetParameters, '/amcl/get_parameters', callback_group=self.group)
+        self._amcl_param_writer = self.create_client(
+            SetParametersAtomically, '/amcl/set_parameters_atomically',
+            callback_group=self.group)
+        self._amcl_normal_thresholds = None
+        self._amcl_updates_locked = False
         self._node_states = {
             name: (self.create_client(GetState, f'/{name}/get_state', callback_group=self.group),
                    self.create_client(ChangeState, f'/{name}/change_state',
@@ -512,8 +571,10 @@ class RuntimeControl(Node):
         if reply.result != LoadMap.Response.RESULT_SUCCESS:
             raise RuntimeError(f'map_server rejected {path}: {reply.result}')
         self.map_path = path
+        no_walls = path in (self.default_map, self.blank_map) or map_has_no_walls(path)
+        self._configure_amcl_for_map(no_walls)
         self._publish_map(False, 'map loaded; preparing robot pose')
-        if pose is not None or path in (self.default_map, self.blank_map):
+        if pose is not None or no_walls:
             before = self._pose_sequence
             request = SetInitialPose.Request()
             if pose is not None:
@@ -521,6 +582,10 @@ class RuntimeControl(Node):
             else:
                 request.pose.header.frame_id = 'map'
                 request.pose.pose.pose.orientation.w = 1.0
+                if no_walls:
+                    cov = [0.0] * 36
+                    cov[0] = cov[7] = cov[35] = BLANK_INITIAL_COVARIANCE_DIAG
+                    request.pose.pose.covariance = cov
             request.pose.header.stamp = self.get_clock().now().to_msg()
             self._call(self._initial_pose, request, 'AMCL initial pose')
             # Map-source replacement needs a real estimate, not just the
@@ -1220,6 +1285,57 @@ class RuntimeControl(Node):
                 raise RuntimeError('AMCL did not publish its restored pose')
             time.sleep(0.02)
 
+    def _read_amcl_thresholds(self):
+        reader = getattr(self, '_amcl_param_reader', None)
+        if reader is None:
+            return (AMCL_DEFAULT_UPDATE_MIN_D, AMCL_DEFAULT_UPDATE_MIN_A)
+        try:
+            reply = self._call(
+                reader,
+                GetParameters.Request(names=['update_min_d', 'update_min_a']),
+                'AMCL read thresholds',
+                read_only=True,
+            )
+            if (len(reply.values) == 2 and all(
+                    v.type == ParameterType.PARAMETER_DOUBLE
+                    and math.isfinite(v.double_value)
+                    and 0.0 <= v.double_value < 100.0
+                    for v in reply.values)):
+                return tuple(v.double_value for v in reply.values)
+        except Exception:  # noqa: B902 - fallback to default thresholds
+            pass
+        return (AMCL_DEFAULT_UPDATE_MIN_D, AMCL_DEFAULT_UPDATE_MIN_A)
+
+    def _configure_amcl_for_map(self, no_walls):
+        """Lock AMCL particle updates on zero-wall maps so odom tracks cleanly."""
+        writer = getattr(self, '_amcl_param_writer', None)
+        if writer is None:
+            return
+        locked = getattr(self, '_amcl_updates_locked', False)
+        if not no_walls and not locked:
+            return
+        try:
+            if no_walls:
+                if getattr(self, '_amcl_normal_thresholds', None) is None:
+                    self._amcl_normal_thresholds = self._read_amcl_thresholds()
+                targets = (AMCL_LOCK_UPDATE_THRESHOLD, AMCL_LOCK_UPDATE_THRESHOLD)
+            else:
+                targets = (getattr(self, '_amcl_normal_thresholds', None)
+                           or (AMCL_DEFAULT_UPDATE_MIN_D, AMCL_DEFAULT_UPDATE_MIN_A))
+            request = SetParametersAtomically.Request(parameters=[
+                Parameter(name=name, value=ParameterValue(
+                    type=ParameterType.PARAMETER_DOUBLE, double_value=float(value)))
+                for name, value in zip(('update_min_d', 'update_min_a'), targets)
+            ])
+            reply = self._call(writer, request, 'AMCL update thresholds', read_only=True)
+            if not reply.result.successful:
+                self.get_logger().warning(
+                    f'AMCL rejected update thresholds: {reply.result.reason}')
+                return
+            self._amcl_updates_locked = bool(no_walls)
+        except Exception as error:  # noqa: B902 - non-fatal fallback if AMCL param service absent
+            self.get_logger().warning(f'Could not update AMCL thresholds: {error}')
+
     def _start_mapping(self, request, response):
         del request
         with self._lock:
@@ -1432,6 +1548,26 @@ class RuntimeControl(Node):
             'local_only': self.local_only,
         })
 
+    def _spin_tf(self):
+        try:
+            self._tf_executor.spin()
+        except Exception:
+            if self.context.ok():
+                raise
+
+    def destroy_node(self):
+        """Stop the private TF listener before destroying the main node."""
+        tf_executor = getattr(self, '_tf_executor', None)
+        if tf_executor is not None:
+            tf_executor.shutdown(timeout_sec=1.0)
+        tf_thread = getattr(self, '_tf_thread', None)
+        if tf_thread is not None:
+            tf_thread.join(timeout=1.0)
+        tf_node = getattr(self, '_tf_node', None)
+        if tf_node is not None:
+            tf_node.destroy_node()
+        return super().destroy_node()
+
 
 def main(args=None):
     """Run the common dependency owner independently of optional modules."""
@@ -1450,7 +1586,7 @@ def main(args=None):
     previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)}
     try:
         while rclpy.ok() and not node._closing:
-            executor.spin_once(timeout_sec=0.2)
+            executor.spin_once(timeout_sec=0.5)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:

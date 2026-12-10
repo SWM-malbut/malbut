@@ -25,6 +25,7 @@ person_follower:
     # facing the person. No reverse path or second controller is involved.
     backup_action: backup
     retreat_speed_mps: 0.15
+    retreat_abort_cooldown_s: 2.0
     navigation_retry_delay_s: 0.75
     global_frame: map
     odometry_frame: odom

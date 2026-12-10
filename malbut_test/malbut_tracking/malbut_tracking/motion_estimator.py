@@ -62,12 +62,28 @@ class TargetMotionEstimator:
         if stamp_seconds <= previous.stamp_seconds:
             return previous
 
+        elapsed = stamp_seconds - previous.stamp_seconds
+        dx = position.x - previous.position.x
+        dy = position.y - previous.position.y
+        step = math.hypot(dx, dy)
+        max_displacement = self._maximum_speed * elapsed
+        if step > max_displacement and step > 1e-9:
+            # Bound single-frame RGB-D depth spikes before smoothing so a
+            # transient background hit neither teleports the waypoint nor
+            # injects a false closing velocity when the next frame snaps back.
+            scale = max_displacement / step
+            bounded_position = Point2D(
+                previous.position.x + dx * scale,
+                previous.position.y + dy * scale,
+            )
+        else:
+            bounded_position = position
+
         alpha = self._position_alpha
         filtered = Point2D(
-            alpha * position.x + (1.0 - alpha) * previous.position.x,
-            alpha * position.y + (1.0 - alpha) * previous.position.y,
+            alpha * bounded_position.x + (1.0 - alpha) * previous.position.x,
+            alpha * bounded_position.y + (1.0 - alpha) * previous.position.y,
         )
-        elapsed = stamp_seconds - previous.stamp_seconds
         raw_velocity = Point2D(
             (filtered.x - previous.position.x) / elapsed,
             (filtered.y - previous.position.y) / elapsed,

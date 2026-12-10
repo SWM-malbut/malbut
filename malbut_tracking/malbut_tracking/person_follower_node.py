@@ -299,6 +299,7 @@ class PersonFollowerNode(Node):
         # The BackUp goal in progress and Nav2's reported progress on it.
         self._backup_target_m = 0.0
         self._backup_traveled_m = 0.0
+        self._retreat_blocked_until_s = 0.0
         self._lidar_clusters_received = False
         self._last_goal_position: Point2D | None = None
         self._dispatched_route: tuple[Path, bool] | None = None
@@ -424,6 +425,7 @@ class PersonFollowerNode(Node):
         self.declare_parameter('backup_action', 'backup')
         # Slower than the 0.2 m/s driver limit; same as the remote joystick.
         self.declare_parameter('retreat_speed_mps', 0.15)
+        self.declare_parameter('retreat_abort_cooldown_s', 2.0)
         self.declare_parameter('navigation_retry_delay_s', 0.75)
         self.declare_parameter('nav2_planning_timeout_s', 0.20)
         self.declare_parameter('global_frame', 'map')
@@ -511,6 +513,9 @@ class PersonFollowerNode(Node):
         bearing_hold_s = float(self.get_parameter('bearing_unknown_hold_s').value)
         if not math.isfinite(bearing_hold_s) or bearing_hold_s < 0.0:
             raise ValueError('bearing_unknown_hold_s must be finite and non-negative')
+        retreat_cooldown_s = float(self.get_parameter('retreat_abort_cooldown_s').value)
+        if not math.isfinite(retreat_cooldown_s) or retreat_cooldown_s < 0.0:
+            raise ValueError('retreat_abort_cooldown_s must be finite and non-negative')
         for parameter_name in (
             'navigation_retry_delay_s',
             'nav2_planning_timeout_s',
@@ -749,6 +754,7 @@ class PersonFollowerNode(Node):
         self._current_distance = None
         self._remaining_travel_distance_m = 0.0
         self._backup_target_m = self._backup_traveled_m = 0.0
+        self._retreat_blocked_until_s = 0.0
         self._reset_recovery()
         self._reset_goal_pullback()
         self._last_motion_target = None
@@ -2061,6 +2067,19 @@ class PersonFollowerNode(Node):
             if recovery:
                 self._schedule_recovery_navigation_retry()
             return
+        if (
+            decision.command == FollowCommand.RETREAT
+            and now_s < getattr(self, '_retreat_blocked_until_s', 0.0)
+        ):
+            # After BackUp aborts (e.g. obstacle behind the robot), hold safely
+            # instead of oscillating between forward paths and doomed BackUps.
+            self._path_planner.cancel()
+            if self._nav2.mode == MotionMode.NAVIGATE:
+                self._nav2.cancel()
+            self._last_goal_position = None
+            self._remaining_travel_distance_m = 0.0
+            self._publish_track_markers()
+            return
         if decision.command == FollowCommand.HOLD:
             self._alignment_target_yaw = None
             if self._nav2.mode is not None:
@@ -3191,12 +3210,18 @@ class PersonFollowerNode(Node):
                 GoalStatus.STATUS_CANCELED,
             }:
                 # BackUp stops itself before a projected collision or when its
-                # time allowance ends. Hold, then let a later observation retry.
+                # time allowance ends. Pause retreat retries briefly so rear
+                # obstacles do not trigger rapid follow_path <-> BackUp thrash.
+                cooldown_s = float(
+                    self.get_parameter('retreat_abort_cooldown_s').value
+                )
+                self._retreat_blocked_until_s = self._now_seconds() + cooldown_s
                 self._last_goal_position = None
                 self._navigation_failure_count += 1
                 self._schedule_tracking_navigation_retry()
                 self._warn_periodically('retreat_failed', detail)
             else:
+                self._retreat_blocked_until_s = 0.0
                 self._navigation_failure_count = 0
         elif mode == MotionMode.SPIN:
             if (
@@ -3459,6 +3484,7 @@ class PersonFollowerNode(Node):
         self._last_metric_camera_id = ''
         self._last_metric_target_s = None
         self._bearing_hold_until_s = None
+        self._retreat_blocked_until_s = 0.0
         self._last_goal_position = None
         self._last_motion_target = None
         self._last_motion_velocity = None

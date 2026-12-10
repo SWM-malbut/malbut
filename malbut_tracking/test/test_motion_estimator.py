@@ -30,3 +30,16 @@ def test_out_of_order_observation_does_not_rewind_estimate():
     returned = estimator.update(Point2D(9.0, 9.0), 4.0)
     assert returned is newest
     assert estimator.estimate is newest
+
+
+def test_single_frame_depth_spike_is_bounded_without_false_closing_surge():
+    """A 1-frame background depth spike must not teleport or fabricate retreat speed."""
+    estimator = TargetMotionEstimator(0.55, 0.35, 2.0)
+    estimator.update(Point2D(1.0, 0.0), 10.0)
+    # 12 Hz frame hits a 3.3 m background wall (2.3 m jump in 83 ms).
+    spiked = estimator.update(Point2D(3.3, 0.0), 10.0 + 1.0 / 12.0)
+    assert spiked.position.x < 1.15
+    # Next frame returns to the real person; must not fabricate fast approach speed.
+    recovered = estimator.update(Point2D(1.0, 0.0), 10.0 + 2.0 / 12.0)
+    assert recovered.position.x == pytest.approx(1.04, abs=0.02)
+    assert recovered.velocity.x > -0.10

@@ -51,6 +51,7 @@ def _follower():
         'observation_loss_debounce_s': 0.75,
         'visible_target_forget_s': 3.0,
         'bearing_unknown_hold_s': 1.0,
+        'retreat_abort_cooldown_s': 2.0,
         'sensor_transform_queue_timeout_s': 0.30,
         'camera_lidar_fusion_freshness_s': 0.40,
         'camera_lidar_extent_padding_m': 0.15,
@@ -778,6 +779,72 @@ def test_bearing_unknown_hold_coasts_for_non_approaching_person_and_blocks_appro
     blocked = _run_bearing(velocity_x=-1.5, target_x=1.4)
     assert blocked._bearing_hold_until_s is None
     blocked._align_with_target.assert_called_once_with(0.0)
+
+
+def test_backup_abort_sets_retreat_cooldown_to_prevent_thrash():
+    """An aborted BackUp (e.g. rear obstacle) pauses retreat retries briefly."""
+    from action_msgs.msg import GoalStatus
+    from malbut_tracking.follow_policy import FollowSettings
+    from malbut_tracking.navigation import MotionMode
+
+    now = [20.0]
+    params = {
+        'retreat_abort_cooldown_s': 2.0,
+        'approach_prediction_horizon_s': 0.75,
+        'approach_speed_threshold_mps': 0.10,
+        'maximum_travel_m': 0.0,
+    }
+    follower = SimpleNamespace(
+        _state=FollowState.TRACKING,
+        _settings=FollowSettings(1.0, 0.2, 0.2, 0.75),
+        _now_seconds=lambda: now[0],
+        _observation_is_current=Mock(return_value=True),
+        _motion_generation=0,
+        _reset_tracking_plan_cadence=Mock(),
+        _reset_goal_pullback=Mock(),
+        _cancel_tracking_retry=Mock(),
+        _backup_target_m=1.0,
+        _backup_traveled_m=0.0,
+        _remaining_travel_distance_m=0.4,
+        _retreat_blocked_until_s=0.0,
+        _last_goal_position=Point2D(0.0, 0.0),
+        _navigation_failure_count=0,
+        _schedule_tracking_navigation_retry=Mock(),
+        _warn_periodically=Mock(),
+        _path_planner=Mock(busy=False),
+        _nav2=Mock(mode=MotionMode.NAVIGATE, stopping=False),
+        _publish_track_markers=Mock(),
+        _request_retreat=Mock(),
+        _tracking_source='camera',
+        _lidar_proximity_guard_until_s=0.0,
+        _last_motion_command=None,
+        _tracking_retry_pending=False,
+        _tracking_retry_context=None,
+        _alignment_target_yaw=None,
+        get_parameter=lambda name: SimpleNamespace(value=params[name]),
+    )
+    PersonFollowerNode._on_nav2_result(
+        follower, MotionMode.BACKUP, GoalStatus.STATUS_ABORTED, 'backup failed',
+    )
+    assert follower._retreat_blocked_until_s == pytest.approx(22.0)
+
+    # During cooldown, a retreat decision stops forward motion without calling BackUp.
+    now[0] = 20.5
+    PersonFollowerNode._apply_tracking_motion(
+        follower, Point2D(0.0, 0.0), Point2D(0.5, 0.0), 20.5,
+        bearing_only=False, recovery=False,
+    )
+    follower._nav2.cancel.assert_called_once()
+    follower._request_retreat.assert_not_called()
+
+    # Once cooldown expires, retreat dispatches normally again.
+    now[0] = 22.1
+    follower._nav2.mode = None
+    PersonFollowerNode._apply_tracking_motion(
+        follower, Point2D(0.0, 0.0), Point2D(0.5, 0.0), 22.1,
+        bearing_only=False, recovery=False,
+    )
+    follower._request_retreat.assert_called_once()
 
 
 def test_real_follower_uses_latest_only_sensor_subscriptions(monkeypatch):
