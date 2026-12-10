@@ -454,7 +454,9 @@ class RosBridge:
         from std_srvs.srv import SetBool, Trigger
         from nav_msgs.msg import OccupancyGrid
         from rclpy.action import ActionClient
+        from rclpy.executors import SingleThreadedExecutor
         from rclpy.node import Node
+        from rclpy.parameter import Parameter as RosParameter
         from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
         from rosidl_runtime_py.convert import message_to_ordereddict
         from sensor_msgs.msg import Image
@@ -505,7 +507,19 @@ class RosBridge:
         self.localization = {}
         self.runtime_state = {}
         self.tf_buffer = Buffer()
-        self.tf_listener = TransformListener(self.tf_buffer, self.node)
+        # Isolate /tf (33-40 Hz) from the 35+ entity bridge executor.
+        self._tf_node = Node(
+            f'{self.node.get_name()}_tf', context=self.node.context,
+            namespace=self.node.get_namespace(), use_global_arguments=False,
+            start_parameter_services=False, enable_rosout=False,
+            parameter_overrides=[RosParameter(
+                'use_sim_time', value=self.node.get_parameter('use_sim_time').value)])
+        self.tf_listener = TransformListener(self.tf_buffer, self._tf_node)
+        self._tf_executor = SingleThreadedExecutor(context=self.node.context)
+        self._tf_executor.add_node(self._tf_node)
+        self._tf_thread = threading.Thread(
+            target=self._spin_tf, name=f'{node_name}_tf', daemon=True)
+        self._tf_thread.start()
         self.robot_frame = self.node.declare_parameter('robot_frame', 'base_footprint').value
         sensor_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
         topics = {
@@ -571,7 +585,27 @@ class RosBridge:
         self.guard = self.node.create_guard_condition(self._drain)
         self.timer = self.node.create_timer(1.0, self._refresh)
         self.teleop_timer = self.node.create_timer(0.1, self._teleop_watchdog)
+        self.teleop_timer.cancel()
         self._refresh()
+
+    def _spin_tf(self):
+        try:
+            self._tf_executor.spin()
+        except Exception:
+            if self.node.context.ok():
+                raise
+
+    def close_tf(self):
+        """Stop the private TF listener node cleanly."""
+        tf_executor = getattr(self, '_tf_executor', None)
+        if tf_executor is not None:
+            tf_executor.shutdown(timeout_sec=1.0)
+        tf_thread = getattr(self, '_tf_thread', None)
+        if tf_thread is not None:
+            tf_thread.join(timeout=1.0)
+        tf_node = getattr(self, '_tf_node', None)
+        if tf_node is not None:
+            tf_node.destroy_node()
 
     def submit(self, payload):
         """Queue authenticated commands without blocking an HTTP worker on DDS."""
@@ -1098,6 +1132,12 @@ class RosBridge:
         moving = any(payload[key] for key in TELEOP_LIMITS)
         self.teleop_hold_s = float(payload.get('hold_s', TELEOP_TIMEOUT_S))
         self.teleop_received = time.monotonic() if moving else None
+        teleop_timer = getattr(self, 'teleop_timer', None)
+        if teleop_timer is not None:
+            if moving:
+                teleop_timer.reset()
+            else:
+                teleop_timer.cancel()
         self.teleop_publisher.publish(message)
         # manual_control starts manual_drive on the first input; until
         # /malbut/state reports MANUAL nothing moves. The page shows that mode.
@@ -1119,6 +1159,9 @@ class RosBridge:
         """Publish zero if this panel last commanded motion."""
         if self.teleop_received is not None:
             self.teleop_received = None
+            teleop_timer = getattr(self, 'teleop_timer', None)
+            if teleop_timer is not None:
+                teleop_timer.cancel()
             self.teleop_publisher.publish(self.twist())
 
     def _start(self, request_id, payload):
@@ -1456,6 +1499,7 @@ def main(args=None):
             except Exception as error:
                 print(f'WARNING: Owned Bringup shutdown failed: {error}', flush=True)
         executor.shutdown()
+        bridge.close_tf()
         bridge.node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

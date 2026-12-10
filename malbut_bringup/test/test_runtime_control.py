@@ -1418,3 +1418,84 @@ def test_pending_optional_start_does_not_hold_navigation_or_canceled_preparation
     assert _prepare(node, 'autoslam').success
     worker.submit.assert_called_once()
     first.close()
+
+
+def test_map_has_no_walls_detects_blank_and_walled_maps(tmp_path):
+    blank_pgm = tmp_path / 'blank.pgm'
+    blank_pgm.write_bytes(b'P5\n4 4\n255\n' + bytes([254]) * 16)
+    blank_yaml = tmp_path / 'blank.yaml'
+    blank_yaml.write_text(
+        'image: blank.pgm\nmode: trinary\nresolution: 0.05\n'
+        'origin: [0.0, 0.0, 0.0]\nnegate: 0\noccupied_thresh: 0.65\nfree_thresh: 0.196\n'
+    )
+    walled_pgm = tmp_path / 'walled.pgm'
+    walled_pgm.write_bytes(b'P5\n4 4\n255\n' + bytes([0]) + bytes([254]) * 15)
+    walled_yaml = tmp_path / 'walled.yaml'
+    walled_yaml.write_text(
+        'image: walled.pgm\nmode: trinary\nresolution: 0.05\n'
+        'origin: [0.0, 0.0, 0.0]\nnegate: 0\noccupied_thresh: 0.65\nfree_thresh: 0.196\n'
+    )
+    assert runtime_control.map_has_no_walls(str(blank_yaml)) is True
+    assert runtime_control.map_has_no_walls(str(walled_yaml)) is False
+    assert runtime_control.map_has_no_walls(str(tmp_path / 'missing.yaml')) is False
+
+
+def test_zero_wall_map_locks_amcl_updates_and_restores_on_walled_map(tmp_path):
+    blank_pgm = tmp_path / 'blank.pgm'
+    blank_pgm.write_bytes(b'P5\n4 4\n255\n' + bytes([254]) * 16)
+    blank_yaml = tmp_path / 'blank.yaml'
+    blank_yaml.write_text(
+        'image: blank.pgm\nmode: trinary\nresolution: 0.05\n'
+        'origin: [0.0, 0.0, 0.0]\nnegate: 0\noccupied_thresh: 0.65\nfree_thresh: 0.196\n'
+    )
+    walled_pgm = tmp_path / 'walled.pgm'
+    walled_pgm.write_bytes(b'P5\n4 4\n255\n' + bytes([0]) + bytes([254]) * 15)
+    walled_yaml = tmp_path / 'walled.yaml'
+    walled_yaml.write_text(
+        'image: walled.pgm\nmode: trinary\nresolution: 0.05\n'
+        'origin: [0.0, 0.0, 0.0]\nnegate: 0\noccupied_thresh: 0.65\nfree_thresh: 0.196\n'
+    )
+
+    node = _runtime()
+    node.get_clock.return_value.now.return_value.to_msg.return_value = (
+        runtime_control.Time(seconds=10).to_msg())
+    node._map_server = object()
+    node._initial_pose = object()
+    node._amcl_param_reader = object()
+    node._amcl_param_writer = object()
+    node._amcl_normal_thresholds = None
+    node._amcl_updates_locked = False
+    node._relocalize = None
+    set_calls = []
+    initial_poses = []
+
+    def fake_call(client, request, label, **_kwargs):
+        if client is node._map_server:
+            return LoadMap.Response(result=LoadMap.Response.RESULT_SUCCESS)
+        if client is node._amcl_param_reader:
+            return SimpleNamespace(values=[
+                runtime_control.ParameterValue(
+                    type=runtime_control.ParameterType.PARAMETER_DOUBLE, double_value=0.05),
+                runtime_control.ParameterValue(
+                    type=runtime_control.ParameterType.PARAMETER_DOUBLE, double_value=0.10),
+            ])
+        if client is node._amcl_param_writer:
+            set_calls.append(tuple(p.value.double_value for p in request.parameters))
+            return SimpleNamespace(result=SimpleNamespace(successful=True, reason=''))
+        if client is node._initial_pose:
+            initial_poses.append(request.pose)
+            return SimpleNamespace()
+        raise AssertionError(f'unexpected call: {label}')
+
+    node._call = fake_call
+    RuntimeControl._map_provider(node, str(blank_yaml), restore_on_start=False)
+    assert set_calls == [(runtime_control.AMCL_LOCK_UPDATE_THRESHOLD,
+                          runtime_control.AMCL_LOCK_UPDATE_THRESHOLD)]
+    assert node._amcl_updates_locked is True
+    assert len(initial_poses) == 1
+    assert initial_poses[0].pose.covariance[0] == runtime_control.BLANK_INITIAL_COVARIANCE_DIAG
+
+    RuntimeControl._map_provider(node, str(walled_yaml), restore_on_start=False)
+    assert set_calls[-1] == (0.05, 0.10)
+    assert node._amcl_updates_locked is False
+    assert len(initial_poses) == 1

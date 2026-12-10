@@ -144,7 +144,8 @@ def run_with_fall_rules(
                 stopped.wait(0.05)
                 continue
             try:
-                executor.spin_once(timeout_sec=0.05)
+                spin_timeout = 0.05 if descriptor is not None else 0.25
+                executor.spin_once(timeout_sec=spin_timeout)
                 descriptor = read_commands_fn(node, descriptor, lines)
             except ExternalShutdownException:
                 break

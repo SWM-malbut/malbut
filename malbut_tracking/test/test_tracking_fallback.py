@@ -32,6 +32,7 @@ def _fixture(wall_x=None, map_time=20.0):
         'tracking_controller_id': 'FollowPath',
         'goal_checker_id': 'general_goal_checker',
         'retreat_speed_mps': 0.15,
+        'retreat_abort_cooldown_s': 2.0,
     }
     from builtin_interfaces.msg import Time
     follower = SimpleNamespace(

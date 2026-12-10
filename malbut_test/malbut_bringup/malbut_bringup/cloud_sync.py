@@ -1106,6 +1106,7 @@ def main(args=None):
         if sync is not None:
             sync.close()
         executor.shutdown()
+        bridge.close_tf()
         bridge.node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

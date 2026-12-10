@@ -413,7 +413,10 @@ def spin_ready(node, *, executor=None, limit=READY_PER_TURN):
 async def spin_runtime(node, *, key_sync=None, key_sync_interval_s=None, clock=time.monotonic):
     """ROS callbacks and monitor state share one loop; network waits yield it."""
     import rclpy
+    from rclpy.executors import SingleThreadedExecutor
 
+    executor = SingleThreadedExecutor(context=getattr(node, 'context', None))
+    executor.add_node(node)
     check = None
     key_fetch, next_key_sync = None, clock()
     try:
@@ -426,7 +429,7 @@ async def spin_runtime(node, *, key_sync=None, key_sync_interval_s=None, clock=t
                 if key_fetch is None and clock() >= next_key_sync:
                     key_fetch = asyncio.ensure_future(asyncio.to_thread(key_sync.fetch))
                     next_key_sync = clock() + key_sync_interval_s
-            spin_ready(node)
+            spin_ready(node, executor=executor)
             node.control.refresh()
             node.monitor.maintain_associations()
             if node.tracking is not None:
@@ -437,8 +440,10 @@ async def spin_runtime(node, *, key_sync=None, key_sync_interval_s=None, clock=t
             if check is None and node.control.cloud_block_reason is None:
                 check = asyncio.create_task(node.monitor.run_once())
             node.publish_events()
-            await asyncio.sleep(0.01)
+            await asyncio.sleep(0.03)
     finally:
+        executor.remove_node(node)
+        executor.shutdown(timeout_sec=0)
         node.control.close()
         try:
             if node.tracking is not None:
