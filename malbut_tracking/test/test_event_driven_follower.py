@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+from malbut_interfaces.action import FollowPerson
 import pytest
 
 from malbut_tracking.follow_policy import FollowSettings
@@ -188,18 +189,21 @@ def test_waiting_for_first_person_does_not_start_blind_search():
     follower._publish_feedback.assert_not_called()
 
 
-def test_loss_deadline_is_one_shot_and_starts_recovery_once():
-    """An expired observation deadline replaces periodic loss polling."""
+def test_registered_loss_deadline_is_one_shot_and_starts_recovery_once():
+    """A registered target is not replaced by a stranger after a timeout."""
     follower = SimpleNamespace(
         _loss_timer=Mock(),
         _active_goal=object(),
         _settings=SimpleNamespace(observation_loss_debounce_s=0.75),
         _last_target_received_s=4.0,
         _state=FollowState.TRACKING,
+        _target_mode=FollowPerson.Goal.REGISTERED_PERSON,
         _now_seconds=Mock(return_value=5.0),
         _begin_loss_recovery=Mock(),
         _publish_feedback=Mock(),
     )
+    follower._check_visible_target_loss = (
+        lambda now: PersonFollowerNode._check_visible_target_loss(follower, now))
     follower._begin_loss_recovery.side_effect = lambda _now: setattr(
         follower,
         '_state',

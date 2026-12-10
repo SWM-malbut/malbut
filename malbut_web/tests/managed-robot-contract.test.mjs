@@ -71,9 +71,14 @@ test("real robot tools accept only bounded map, velocity, Zone and debug request
 });
 
 test("runtime selection does not accept paths or executable arguments", () => {
-  for (const payload of [{ mode: "mapping" }, { mode: "navigation", map: "home.yaml" }]) {
+  for (const payload of [
+    { mode: "mapping" },
+    { mode: "navigation", map: "home.yaml" },
+    { mode: "navigation", map: "@blank" },
+  ]) {
     assert.ok(parseRobotCommand({ operation: "runtime_start", payload }));
   }
+  assert.equal(parseRobotCommand({ operation: "map_delete", payload: { map: "@blank" } }), null);
   for (const payload of [
     { mode: "navigation", map: "../home.yaml" },
     { mode: "navigation", map: "/tmp/home.yaml" },

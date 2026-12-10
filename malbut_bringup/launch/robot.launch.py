@@ -2,10 +2,13 @@
 
 from malbut_bringup.nav2_stack import nav2_actions
 from malbut_bringup.map_selection import remembered_map
-from malbut_bringup.runtime_control import PREPARE_PREFIX, PROFILES
+from malbut_bringup.runtime_control import (
+    CHECK_ADMISSION_SERVICE, PREPARE_PREFIX, PROFILES, SAVED_MAP_CAPABILITIES,
+)
 
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 from malbut_bringup.launch_support import (
     description, file_path as _file, include as _include, package_file as _package_file,
@@ -68,6 +71,11 @@ def _setup(context):
                                          and value('use_sim_time') != 'true'),
             # Manager owns admission/safety; optional modules do not gate it.
             'ready_topic': '',
+            'admission_check_service': CHECK_ADMISSION_SERVICE,
+            'admission_guarded_capabilities': sorted(SAVED_MAP_CAPABILITIES),
+            'disabled_capabilities': (['recovery']
+                                      if getattr(context.locals, 'malbut_modular_bringup', False)
+                                      else ['']),
             'prepare_service_prefix': PREPARE_PREFIX,
             'prepared_capabilities': list(PROFILES),
         }],
@@ -79,7 +87,7 @@ def _setup(context):
                      'map_selection_file': value('map_selection_file'),
                      'relocalize_action': ('/relocalize'
                                            if value('restore_pose') == 'true' else ''),
-                     'on_demand_specs': value('on_demand_specs'),
+                     'on_demand_specs': ParameterValue(value('on_demand_specs'), value_type=str),
                      'on_demand_idle_timeout_s': float(value('on_demand_idle_timeout_s')),
                      'on_demand_start_timeout_s': float(value('on_demand_start_timeout_s'))}],
     ))

@@ -30,7 +30,8 @@ def _setup(context):
     deferred = {}
     if value('on_demand_modules') == 'true':
         for name in ON_DEMAND_MODULES:
-            if name in enabled:
+            # Tracking warms YOLO at startup and pauses RGB only.
+            if name != 'tracking' and name in enabled:
                 enabled.remove(name)
                 deferred[name] = {
                     'launch_file': package_file('malbut_bringup', f'launch/{name}.launch.py'),

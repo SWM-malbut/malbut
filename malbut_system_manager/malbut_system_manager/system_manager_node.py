@@ -20,6 +20,7 @@ from rclpy.task import Future
 from malbut_interfaces.action import ExecuteMission
 from malbut_interfaces.msg import MissionStatus, SystemState as SystemStateMsg
 from std_msgs.msg import String
+from std_srvs.srv import Trigger
 
 from .manifest_registry import (
     ManifestError,
@@ -115,6 +116,15 @@ class SystemManagerNode(Node):
         state_qos = QoSProfile(depth=1)
         state_qos.reliability = ReliabilityPolicy.RELIABLE
         state_qos.durability = DurabilityPolicy.TRANSIENT_LOCAL
+        check_service = self.declare_parameter('admission_check_service', '').value
+        guarded = self.declare_parameter('admission_guarded_capabilities', ['']).value
+        self._admission_guarded = frozenset(filter(None, guarded))
+        self._admission_client = (self.create_client(
+            Trigger, check_service, callback_group=self._client_group) if check_service else None)
+        self._admission_checks = {}
+        self._admission_timeout_s = goal_response_timeout_s
+        self._disabled_capabilities = frozenset(filter(None, self.declare_parameter(
+            'disabled_capabilities', ['']).value))
         self._state_publisher = self.create_publisher(
             SystemStateMsg,
             STATE_TOPIC,
@@ -125,7 +135,7 @@ class SystemManagerNode(Node):
         _require_positive_finite('state_publish_retry_period_s', state_retry_period)
         self._state_publish_pending = False
         self._state_retry_timer = self.create_timer(
-            state_retry_period, self._retry_state_publication,
+            state_retry_period, self._housekeeping,
             callback_group=self._server_group,
             clock=Clock(clock_type=ClockType.STEADY_TIME))
         self._publish_state()
@@ -201,6 +211,51 @@ class SystemManagerNode(Node):
             self._apply_effects(effects)
             self._publish_state()
 
+    async def _check_admission(self, mission_id, capability):
+        """Ask for current permission without changing resource ownership."""
+        if capability in self._disabled_capabilities:
+            return '이 Bringup에서는 이 기능을 사용할 수 없습니다.'
+        if capability not in self._admission_guarded:
+            return ''
+        unavailable = '현재 기능 실행 조건을 확인하지 못했습니다.'
+        client = self._admission_client
+        try:
+            if client is None or not client.service_is_ready():
+                return unavailable
+        except Exception:
+            return unavailable
+        settled = Future()
+        deadline = time.monotonic() + self._admission_timeout_s
+        with self._lock:
+            if not self._accepting_goals or mission_id in self._early_cancellations:
+                return unavailable
+            self._admission_checks[mission_id] = (settled, deadline)
+
+        def finish(message):
+            with self._lock:
+                if not settled.done():
+                    settled.set_result(message if time.monotonic() < deadline else unavailable)
+
+        def received(future):
+            try:
+                reply = future.result()
+                finish('' if reply.success else reply.message or unavailable)
+            except Exception:
+                finish(unavailable)
+
+        request = None
+        try:
+            request = client.call_async(Trigger.Request())
+            request.add_done_callback(received)
+            return await settled
+        except Exception:
+            return unavailable
+        finally:
+            if request is not None and not request.done():
+                # Detach the client request. Its server may still reply, but
+                # no callback from it may affect this admission decision.
+                client.remove_pending_request(request)
+
     def destroy_node(self) -> bool:
         """Stop accepting work and release dynamic Action clients."""
         self._accepting_goals = False
@@ -221,6 +276,9 @@ class SystemManagerNode(Node):
             self._scheduled_patrol.close()
             self._speech.close()
             with self._lock:
+                for pending, _ in self._admission_checks.values():
+                    if not pending.done():
+                        pending.set_result('system manager is shutting down')
                 effects = self._scheduler.request_shutdown()
             self._apply_effects(effects)
             self._publish_state()
@@ -269,7 +327,7 @@ class SystemManagerNode(Node):
     def public_context_count(self) -> int:
         """Return public Action callbacks that have not returned yet."""
         with self._lock:
-            return len(self._contexts)
+            return len(self._contexts) + len(self._admission_checks)
 
     @property
     def shutdown_timeout_s(self) -> float:
@@ -288,6 +346,9 @@ class SystemManagerNode(Node):
             with self._lock:
                 if mission_id not in self._contexts:
                     self._early_cancellations.add(mission_id)
+                    check = self._admission_checks.get(mission_id)
+                    if check is not None and not check[0].done():
+                        check[0].set_result('mission canceled before admission')
                     return CancelResponse.ACCEPT
                 accepted, effects = self._scheduler.request_cancel(mission_id)
             if accepted:
@@ -322,11 +383,13 @@ class SystemManagerNode(Node):
                 goal_handle.abort()
             return result
 
+        denial = await self._check_admission(mission_id, manifest.capability_id)
         context = _MissionContext(goal_handle, Future())
         mission = MissionRecord(mission_id, manifest, arguments)
         with self._effects_lock:
             with self._lock:
                 self._contexts[mission_id] = context
+                self._admission_checks.pop(mission_id, None)
                 canceled_early = (
                     mission_id in self._early_cancellations
                     or goal_handle.is_cancel_requested
@@ -352,6 +415,12 @@ class SystemManagerNode(Node):
                             )
                         ]
                     )
+                elif denial:
+                    # A refused mission must never reach conflict arbitration:
+                    # that would cancel a running mission before preparation.
+                    effects = SchedulerEffects(complete=[MissionCompletion(
+                        mission_id, TerminalOutcome.ABORTED, message=denial,
+                    )])
                 elif (mission_id in self._scheduled_patrol.goal_ids
                       and not self._scheduled_patrol.available()):
                     effects = SchedulerEffects(complete=[MissionCompletion(
@@ -608,6 +677,16 @@ class SystemManagerNode(Node):
             else:
                 self._state_publish_pending = False
 
+    def _housekeeping(self) -> None:
+        # Use the existing steady-clock tick. No per-request timers or extra
+        # callbacks that need to survive cancellation of the public goal.
+        with self._lock:
+            now = time.monotonic()
+            for pending, deadline in self._admission_checks.values():
+                if now >= deadline and not pending.done():
+                    pending.set_result('현재 기능 실행 조건을 확인하지 못했습니다.')
+        self._retry_state_publication()
+
     def _retry_state_publication(self) -> None:
         with self._effects_lock:
             if self._state_publish_pending:
@@ -701,15 +780,21 @@ def _control_mode_value(mode: ControlMode) -> int:
 
 def main(args=None) -> None:
     """Run the system manager on a multithreaded executor."""
-    previous_sigterm_handler = signal.getsignal(signal.SIGTERM)
-    signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
     rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
     node = None
     executor = MultiThreadedExecutor(num_threads=4)
+    stopping = False
+
+    def stop(_signum, _frame):
+        # Launch may send a second signal while downstream goals are draining.
+        nonlocal stopping
+        stopping = True
+
+    previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)}
     try:
         node = SystemManagerNode()
         executor.add_node(node)
-        while rclpy.ok():
+        while rclpy.ok() and not stopping:
             executor.spin_once(timeout_sec=0.1)
     except (ExternalShutdownException, KeyboardInterrupt):
         pass
@@ -752,16 +837,16 @@ def main(args=None) -> None:
             node.get_logger().error(
                 'Timed out while stopping the ROS executor'
             )
+        # Humble's executor shutdown does not join its Python worker pool.
+        # Drop handlers that have not started and join before destroying ROS.
+        executor._executor.shutdown(wait=True, cancel_futures=True)
         if node is not None:
             node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
-        signal.signal(signal.SIGTERM, previous_sigterm_handler)
-
-
-def _raise_keyboard_interrupt(_signum, _frame) -> None:
-    """Turn SIGTERM into the same orderly path used by Ctrl-C."""
-    raise KeyboardInterrupt
+        if not stopping:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
 
 
 def _set_ready_when_canceling(goal_handle, ready: Future) -> None:

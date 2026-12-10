@@ -6,6 +6,7 @@ from unittest.mock import Mock
 import pytest
 
 from malbut_tracking.geometry import Point2D
+from malbut_tracking.navigation import MotionMode
 from malbut_tracking.person_follower_node import (
     FollowState, PersonFollowerNode, RecoveryPhase,
 )
@@ -14,6 +15,8 @@ from malbut_tracking.person_follower_node import (
 def _follower(state=FollowState.TRACKING):
     node = SimpleNamespace(
         _active_goal=object(), _state=state,
+        _bearing_hold_until_s=None, _latest_global_costmap=None,
+        _nav2=Mock(), _recovery_plan_grid_stamp_s=None,
         _path_planner=Mock(busy=False), _recovery_retry_timer=Mock(),
         _recovery_phase=RecoveryPhase.REACHING_LAST_POSITION,
         _last_goal_position=Point2D(1.0, 0.0),
@@ -77,3 +80,29 @@ def test_late_recovery_route_cannot_replace_the_next_recovery_phase():
         None, 1, 1, RecoveryPhase.FINISHING_WAYPOINT,
     )
     node._dispatch_tracking_path.assert_not_called()
+
+
+def test_bearing_hold_never_replans_and_cancels_on_expiry():
+    """A brief gap may keep a verified path but may not create a new one."""
+    node = _follower()
+    node._bearing_hold_until_s = 20.1
+    PersonFollowerNode._on_motion_refresh(node)
+    node._nav2.cancel.assert_not_called()
+    node._plan_latest_observation_if_pending.assert_not_called()
+    node._now_seconds = lambda: 20.2
+    PersonFollowerNode._on_motion_refresh(node)
+    node._nav2.cancel.assert_called_once()
+    node._plan_latest_observation_if_pending.assert_not_called()
+
+
+def test_frozen_recovery_replans_when_its_costmap_changes():
+    """An unchanged costmap does not cause a request every refresh."""
+    node = _follower(FollowState.RECOVERING)
+    node._nav2.mode = MotionMode.NAVIGATE
+    node._latest_global_costmap = SimpleNamespace(stamp_seconds=20.0)
+    node._recovery_plan_grid_stamp_s = 20.0
+    PersonFollowerNode._on_motion_refresh(node)
+    node._request_last_seen_recovery.assert_not_called()
+    node._latest_global_costmap.stamp_seconds = 21.0
+    PersonFollowerNode._on_motion_refresh(node)
+    node._request_last_seen_recovery.assert_called_once_with(20.0)

@@ -33,6 +33,12 @@ def _setup(context):
         'inference_backend', 'dnn_target', 'publish_debug_image', 'use_sim_time',
     )}
     options.update(perception_files)
+    # Fortress labels RGB-D images with the body frame used by its point cloud.
+    # The localizer projects pixels in optical coordinates; hardware still uses
+    # the frame supplied by the camera driver.
+    optical_default = 'camera_depth_optical_frame' if value('use_sim_time') == 'true' else ''
+    options['projection_frame'] = LaunchConfiguration(
+        'projection_frame', default=optical_default).perform(context)
     options['reid_backend'] = 'osnet'
     options['start_enabled'] = 'false'
     actions.append(_include(_package_file(

@@ -230,7 +230,7 @@ private:
     }
   }
 
-  void on_static_map(const nav_msgs::msg::OccupancyGrid::SharedPtr message)
+  void on_static_map(nav_msgs::msg::OccupancyGrid::ConstSharedPtr message)
   {
     if (!processing_enabled_) {
       return;
@@ -245,6 +245,20 @@ private:
         get_logger(),
         "Ignoring invalid static map or frame mismatch (%s != %s)",
         message->header.frame_id.c_str(), global_frame_.c_str());
+      return;
+    }
+
+    // Wake-up still requires a valid /map sample. Ignore its publication
+    // timestamps; reuse only if the geometry and all occupancy bytes match.
+    if (cached_map_ != nullptr &&
+      cached_map_->header.frame_id == message->header.frame_id &&
+      cached_map_->info.width == message->info.width &&
+      cached_map_->info.height == message->info.height &&
+      cached_map_->info.resolution == message->info.resolution &&
+      cached_map_->info.origin == message->info.origin &&
+      cached_map_->data == message->data)
+    {
+      map_ready_ = true;
       return;
     }
 
@@ -285,6 +299,7 @@ private:
         static_cast<int>(map_height_), static_cast<int>(map_width_), CV_32FC1,
         cv::Scalar(std::numeric_limits<float>::infinity()));
     }
+    cached_map_ = std::move(message);
     map_ready_ = true;
     RCLCPP_INFO(
       get_logger(), "Cached static distance field (%u x %u)",
@@ -441,11 +456,13 @@ private:
         continue;
       }
       double min_range = std::numeric_limits<double>::infinity();
-      for (const auto & point : group.points) {
-        if (point.scan_index < scan->ranges.size()) {
-          const float r = scan->ranges[point.scan_index];
-          if (std::isfinite(r) && r > 0.0f) {
-            min_range = std::min(min_range, static_cast<double>(r));
+      if (maximum_clusters_ > 0) {
+        for (const auto & point : group.points) {
+          if (point.scan_index < scan->ranges.size()) {
+            const float r = scan->ranges[point.scan_index];
+            if (std::isfinite(r) && r > 0.0f) {
+              min_range = std::min(min_range, static_cast<double>(r));
+            }
           }
         }
       }
@@ -543,6 +560,7 @@ private:
   double map_origin_sin_{0.0};
   std::vector<bool> known_;
   cv::Mat static_distance_m_;
+  nav_msgs::msg::OccupancyGrid::ConstSharedPtr cached_map_;
 
   laser_geometry::LaserProjection projector_;
   std::unique_ptr<tf2_ros::Buffer> tf_buffer_;

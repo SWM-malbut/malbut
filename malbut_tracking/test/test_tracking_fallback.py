@@ -42,6 +42,8 @@ def _fixture(wall_x=None, map_time=20.0):
         _last_motion_bearing_only=False, _last_motion_velocity=None,
         _line_fallback_pending=True,
         _goal_pullback_m=0.0, _goal_pullback_anchor=None,
+        _standoff_blocked_at=None, _dispatched_route=None,
+        _robot_pose=lambda: (Point2D(0.0, 0.0), 0.0),
         _path_planner=Mock(busy=True), _nav2=Mock(),
         _dispatch_tracking_path=Mock(return_value=True),
         _schedule_tracking_navigation_retry=Mock(), _warn_periodically=Mock(),
@@ -210,6 +212,20 @@ def test_plan_uses_observed_person_without_velocity_lookahead():
     assert follower._on_tracking_path.call_args.args[2] == person
 
 
+def test_clear_corridor_plans_directly_to_the_standoff():
+    """Prefer the standoff when the entire approach corridor is clear."""
+    follower = _bind(_fixture(), '_pulled_back_goal')
+    follower._parameters['goal_initial_pullback_m'] = 0.5
+    follower._on_tracking_path = Mock()
+    robot, person = Point2D(0.25, 0.25), Point2D(3.25, 0.25)
+    decision = decide_follow_motion(robot, person, follower._settings)
+    PersonFollowerNode._request_tracking_path(
+        follower, robot, person, decision, False, 'camera', 20_000_000_000, 1,
+    )
+    pose = follower._path_planner.compute.call_args.args[0]
+    assert (pose.pose.position.x, pose.pose.position.y) == (2.25, 0.25)
+
+
 def test_pulled_back_goal_moves_toward_the_robot_and_stops_at_the_standoff():
     """Each failed cycle steps one planner tolerance closer, never past the standoff."""
     follower = _bind(_fixture(), '_raise_goal_pullback', '_pulled_back_goal')
@@ -298,6 +314,17 @@ def test_too_close_person_backs_the_robot_up_with_the_nav2_behavior():
     follower._nav2.backup.return_value = False
     PersonFollowerNode._request_retreat(follower, robot, decision, False)
     follower._schedule_tracking_navigation_retry.assert_called_once()
+
+
+def test_retreat_never_backs_toward_a_person_behind_the_robot():
+    """The BackUp server drives along body -x regardless of the person bearing."""
+    follower = _fixture()
+    robot, target = Point2D(1.0, 0.0), Point2D(0.4, 0.0)
+    decision = _retreating(follower, robot, target)
+    follower._nav2.mode = MotionMode.BACKUP
+    PersonFollowerNode._request_retreat(follower, robot, decision, False)
+    follower._nav2.backup.assert_not_called()
+    follower._nav2.cancel.assert_called_once()
 
 
 def test_running_backup_is_kept_unless_the_person_keeps_closing_in():

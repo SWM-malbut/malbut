@@ -550,6 +550,8 @@ def state_payload(snapshot, map_info, maps, observed_at=None, navigation=None):
         'map': Path(localization['map']).name if localization.get('map') else None,
         'message': str(localization.get('message') or '')[:512],
     }
+    if localization.get('local_only') is True:
+        runtime['localization']['local_only'] = True
     mode = runtime.get('mode') if runtime.get('state') not in ('STOPPED', 'ERROR') else None
     servers = snapshot.get('servers', {})
     pose = map_info.get('pose') if map_info.get('active') else None
@@ -588,7 +590,8 @@ def state_payload(snapshot, map_info, maps, observed_at=None, navigation=None):
             ready=bool(mode == 'navigation' and runtime.get('ready') and pose
                        and servers.get('manager')),
             can_follow=bool(servers.get('follow_person')),
-            can_patrol=bool(snapshot.get('patrol') is not None or servers.get('patrol')),
+            can_patrol=(localization.get('local_only') is not True
+                        and bool(snapshot.get('patrol') is not None or servers.get('patrol'))),
             fall_stop=snapshot.get('patrol_fall'), fall_check=snapshot.get('fall_check')),
         'mapRevision': int(map_info.get('version', 0)),
         'observedAt': observed_at or datetime.now(timezone.utc).isoformat(),

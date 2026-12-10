@@ -21,7 +21,7 @@ from rclpy.clock import Clock, ClockType
 from rclpy.duration import Duration
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
-from rclpy.qos import QoSProfile, ReliabilityPolicy
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.task import Future
 from rclpy.time import Time
 from std_msgs.msg import String
@@ -61,7 +61,7 @@ from .navigation import (
     Nav2PathClient,
     PATH_TIMEOUT_PREFIX,
 )
-from .path_sampling import path_length_m, path_to_standoff
+from .path_sampling import path_length_m, path_to_standoff, reuses_route
 from .target_association import (
     TargetCandidate,
     fuse_camera_bearing_with_lidar_range,
@@ -96,6 +96,7 @@ _ALLOWED_FOLLOW_TRANSITIONS = {
     FollowState.IDLE: {FollowState.TRACKING, FollowState.STOPPED},
     FollowState.TRACKING: {FollowState.RECOVERING, FollowState.STOPPED},
     FollowState.RECOVERING: {
+        FollowState.IDLE,
         FollowState.TRACKING,
         FollowState.STOPPED,
     },
@@ -112,6 +113,14 @@ def _stamp_nanoseconds(stamp) -> int:
 
 def _monotonic_nanoseconds() -> int:
     return time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+
+
+def _range_variance(detection: Detection3D) -> float:
+    return max(
+        (float(result.pose.covariance[14]) for result in detection.results
+         if result.hypothesis.class_id == 'person'),
+        default=0.0,
+    )
 
 
 class PersonFollowerNode(Node):
@@ -212,6 +221,12 @@ class PersonFollowerNode(Node):
             self._on_lidar_clusters,
             QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT),
         )
+        self._local_only = False
+        self._map_source = None
+        self._localization_subscription = self.create_subscription(
+            String, '/malbut/localization/state', self._on_localization_state,
+            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
+        )
         self._costmap_subscription = None
         self._action_server = ActionServer(
             self,
@@ -230,9 +245,11 @@ class PersonFollowerNode(Node):
         self._target_person_id = ''
         self._observed_track_id = ''
         self._detector_track_id = ''
+        self._pending_camera_identity = None
         self._state = FollowState.STOPPED
         self._recovery_phase = RecoveryPhase.NONE
         self._last_target_received_s: float | None = None
+        self._visible_target_missing_since_s: float | None = None
         self._last_camera_seen_s: float | None = None
         self._last_camera_source_stamp_ns: int | None = None
         self._last_camera_frame_s: float | None = None
@@ -242,23 +259,31 @@ class PersonFollowerNode(Node):
         self._camera_miss_count = 0
         self._last_precise_camera_position: Point2D | None = None
         self._last_lidar_stamp_s: float | None = None
+        self._last_lidar_input_stamp_s: float | None = None
         self._lidar_proximity_guard_until_s = 0.0
         self._latest_global_costmap: CostmapGrid | None = None
         # Planner-tolerance steps taken from the person toward the robot after
         # Nav2 reported no path to the person's own position.
         self._goal_pullback_m = 0.0
         self._goal_pullback_anchor: Point2D | None = None
+        self._standoff_blocked_at: Point2D | None = None
         # The BackUp goal in progress and Nav2's reported progress on it.
         self._backup_target_m = 0.0
         self._backup_traveled_m = 0.0
         self._lidar_clusters_received = False
         self._last_goal_position: Point2D | None = None
+        self._dispatched_route: tuple[Path, bool] | None = None
+        self._last_plan_key = None
         self._last_target_pose = PoseStamped()
+        self._last_metric_camera_id = ''
+        self._last_metric_target_s: float | None = None
+        self._bearing_hold_until_s: float | None = None
         self._last_target_height = 0.0
         self._current_distance: float | None = None
         self._remaining_travel_distance_m = 0.0
         self._recovery_path_requested = False
         self._recovery_navigation_active = False
+        self._recovery_plan_grid_stamp_s: float | None = None
         self._recovery_scan_started = False
         self._recovery_direction_target: Point2D | None = None
         self._recovery_last_position: Point2D | None = None
@@ -376,6 +401,7 @@ class PersonFollowerNode(Node):
         self.declare_parameter('odometry_frame', 'odom')
         self.declare_parameter('robot_frame', 'base_footprint')
         self.declare_parameter('minimum_confidence', 0.20)
+        self.declare_parameter('acquisition_minimum_confidence', 0.50)
         self.declare_parameter('tracker_process_variance', 1.0)
         self.declare_parameter('tracker_measurement_variance', 0.04)
         self.declare_parameter('mahalanobis_gate', 9.21)
@@ -415,6 +441,7 @@ class PersonFollowerNode(Node):
         self.declare_parameter('goal_pullback_step_m', 0.50)
         self.declare_parameter('goal_initial_pullback_m', 0.50)
         self.declare_parameter('observation_loss_debounce_s', 0.75)
+        self.declare_parameter('visible_target_forget_s', 3.0)
         self.declare_parameter('recovery_direction_minimum_turn_rad', 0.70)
         self.declare_parameter('recovery_waypoint_tolerance_m', 0.08)
         self.declare_parameter('recovery_scan_angle_rad', 4.71238898)
@@ -439,8 +466,14 @@ class PersonFollowerNode(Node):
             raise ValueError('lidar_clusters_topic must be absolute')
         if not str(self.get_parameter('odometry_frame').value):
             raise ValueError('odometry_frame must not be empty')
-        if float(self.get_parameter('minimum_confidence').value) < 0.0:
-            raise ValueError('minimum_confidence must be non-negative')
+        if not (
+            0.0 <= float(self.get_parameter('minimum_confidence').value)
+            <= float(self.get_parameter('acquisition_minimum_confidence').value) <= 1.0
+        ):
+            raise ValueError('confidence thresholds must be ordered in [0, 1]')
+        forget_s = float(self.get_parameter('visible_target_forget_s').value)
+        if not math.isfinite(forget_s) or forget_s <= 0.0:
+            raise ValueError('visible_target_forget_s must be finite and positive')
         for parameter_name in (
             'navigation_retry_delay_s',
             'nav2_planning_timeout_s',
@@ -624,15 +657,33 @@ class PersonFollowerNode(Node):
     def _handle_accepted(self, goal_handle) -> None:
         self._set_follow_inputs(True)
         self._active_goal = goal_handle
-        self._line_fallback_pending = False
         self._result_future = Future()
         self._settings = self._settings_for_goal(goal_handle.request)
         self._target_mode = int(goal_handle.request.target_mode)
         self._target_person_id = str(
             goal_handle.request.target_person_id
         ).strip()
+        self._motion_generation = 0
+        self._goal_dispatch_count = 0
+        self._reset_tracked_target()
+        self._set_state(FollowState.IDLE)
+        goal_handle.execute()
+        self.get_logger().info(
+            'Waiting to acquire '
+            + (
+                f'registered person {self._target_person_id!r}'
+                if self._target_mode == FollowPerson.Goal.REGISTERED_PERSON
+                else 'the first visible person'
+            )
+            + f' at {self._settings.desired_distance_m:.2f} m'
+        )
+
+    def _reset_tracked_target(self) -> None:
+        """Reset person-specific state without replacing the follow action."""
+        self._line_fallback_pending = False
         self._observed_track_id = ''
         self._detector_track_id = ''
+        self._pending_camera_identity = None
         self._obstacle_tracker.clear_selection()
         self._camera_estimator.reset()
         self._last_target_received_s = None
@@ -645,43 +696,35 @@ class PersonFollowerNode(Node):
         self._camera_miss_count = 0
         self._last_precise_camera_position = None
         self._last_lidar_stamp_s = None
+        self._last_lidar_input_stamp_s = None
         self._lidar_proximity_guard_until_s = 0.0
         self._last_goal_position = None
+        self._dispatched_route = None
+        self._last_plan_key = None
         self._last_target_pose = PoseStamped()
+        self._last_metric_camera_id = ''
+        self._last_metric_target_s = None
+        self._bearing_hold_until_s = None
         self._last_target_height = 0.0
         self._last_observed_bearing_rad = 0.0
         self._last_camera_bearing_rad = 0.0
         self._recovery_turn_sign = 1.0
         self._current_distance = None
         self._remaining_travel_distance_m = 0.0
+        self._backup_target_m = self._backup_traveled_m = 0.0
         self._reset_recovery()
+        self._reset_goal_pullback()
         self._last_motion_target = None
         self._last_motion_velocity = None
         self._last_motion_bearing_only = False
         self._last_motion_source_stamp_ns = None
         self._alignment_target_yaw = None
-        self._motion_generation = 0
-        self._goal_dispatch_count = 0
-        self._tracking_retry_pending = False
-        self._tracking_retry_context = None
         self._last_motion_command = None
-        self._tracking_retry_timer.cancel()
+        self._cancel_tracking_retry()
         self._loss_timer.cancel()
         self._pending_detection_timer.cancel()
-        self._recovery_retry_timer.cancel()
         self._navigation_failure_count = 0
         self._tracking_source = 'none'
-        self._set_state(FollowState.IDLE)
-        goal_handle.execute()
-        self.get_logger().info(
-            'Waiting to acquire '
-            + (
-                f'registered person {self._target_person_id!r}'
-                if self._target_mode == FollowPerson.Goal.REGISTERED_PERSON
-                else 'the first visible person'
-            )
-            + f' at {self._settings.desired_distance_m:.2f} m'
-        )
 
     async def _execute_callback(self, goal_handle):
         if goal_handle.status == GoalStatus.STATUS_CANCELED:
@@ -744,10 +787,13 @@ class PersonFollowerNode(Node):
         self._pending_detection_timer.cancel()
         detection, detected_pose = observation
         source_stamp_ns = self._message_stamp_nanoseconds(message, detection)
-        if not self._observation_is_current(source_stamp_ns, now_s):
+        if (not self._observation_is_current(source_stamp_ns, now_s)
+                or (self._last_camera_source_stamp_ns is not None
+                    and source_stamp_ns <= self._last_camera_source_stamp_ns)):
             return
         observation_s = source_stamp_ns * 1e-9
         bearing_only = self._is_bearing_only(detection)
+        range_unknown = not math.isfinite(_range_variance(detection))
         camera_position = Point2D(
             detected_pose.pose.position.x,
             detected_pose.pose.position.y,
@@ -759,35 +805,39 @@ class PersonFollowerNode(Node):
                 'target_tf', f'Target TF unavailable: {error}'
             )
             return
-        if bearing_only:
-            grid = self._latest_global_costmap
-            projected = (
-                first_admissible_point_on_ray(
-                    grid,
-                    robot_position,
-                    camera_position,
-                    int(self.get_parameter('goal_maximum_cost').value),
-                )
-                if grid is not None
-                else None
+        fused_lidar = None
+        if range_unknown:
+            # A missing return has no lower range bound. Only a current,
+            # already associated LiDAR track may provide translation range.
+            fused_lidar = self._camera_lidar_fusion(
+                robot_position, camera_position, observation_s,
+                established_id=detection.id,
             )
-            if projected is None:
-                self._warn_periodically(
-                    'bearing_goal_unavailable',
-                    'No free global-costmap point exists on the camera ray '
-                    'at or beyond the depth range',
+            if fused_lidar is None:
+                self._accept_camera_bearing(
+                    detection.id, camera_position, robot_position, robot_yaw,
+                    source_stamp_ns, now_s,
                 )
                 return
-            camera_position = projected
-        raw_camera_position = camera_position
-        fused_lidar = (
-            None
-            if bearing_only
-            else self._camera_lidar_fusion(
-                robot_position,
-                raw_camera_position,
+            bearing_only = False
+        elif bearing_only:
+            grid = self._latest_global_costmap
+            approach = (
+                first_admissible_point_on_ray(
+                    grid, robot_position, camera_position,
+                    int(self.get_parameter('goal_maximum_cost').value),
+                ) if grid is not None else None
             )
-        )
+            self._accept_camera_bearing(
+                detection.id, camera_position, robot_position, robot_yaw,
+                source_stamp_ns, now_s, approach=approach,
+            )
+            return
+        raw_camera_position = camera_position
+        if not bearing_only and not range_unknown:
+            fused_lidar = self._camera_lidar_fusion(
+                robot_position, raw_camera_position, observation_s,
+            )
         if fused_lidar is not None:
             _, camera_position = fused_lidar
         camera_estimate = self._camera_estimator.update(camera_position, observation_s)
@@ -795,7 +845,7 @@ class PersonFollowerNode(Node):
         self._last_camera_source_stamp_ns = source_stamp_ns
         self._camera_miss_count = 0
         self._last_precise_camera_position = (
-            None if bearing_only else raw_camera_position
+            None if range_unknown else raw_camera_position
         )
         self._detector_track_id = detection.id
         self._last_target_height = detected_pose.pose.position.z
@@ -837,7 +887,9 @@ class PersonFollowerNode(Node):
                     lidar_track.track_id,
                     detection.id,
                 )
-            else:
+            elif self._last_lidar_input_stamp_s is not None and self._fusion_stamps_match(
+                self._last_lidar_input_stamp_s, observation_s,
+            ):
                 labeled = self._obstacle_tracker.bind(
                     label,
                     camera_position,
@@ -855,11 +907,7 @@ class PersonFollowerNode(Node):
             self._warn_periodically(
                 'camera_only_tracking',
                 'Person is outside LiDAR association; using '
-                + (
-                    'the first free point beyond the RGB depth bound'
-                    if bearing_only
-                    else 'coarse RGB-D tracking'
-                ),
+                'coarse RGB-D tracking',
             )
         # The RGB-D observation has already been transformed into `map`.
         # LiDAR binding above records which foreground obstacle may continue
@@ -869,19 +917,68 @@ class PersonFollowerNode(Node):
             camera_position,
             robot_position,
             now_s,
-            source=(
-                'bearing'
-                if bearing_only
-                else 'camera_lidar'
-                if fused_lidar is not None
-                else 'camera'
-            ),
-            bearing_only=bearing_only,
-            target_velocity=(
-                None if bearing_only else camera_estimate.velocity
-            ),
+            source='camera_lidar' if fused_lidar is not None else 'camera',
+            target_velocity=camera_estimate.velocity,
             source_stamp_ns=source_stamp_ns,
         )
+
+    def _accept_camera_bearing(
+        self, detector_id, ray, robot_position, robot_yaw, stamp_ns, now_s,
+        *, approach: Point2D | None = None,
+    ) -> None:
+        """Use a ray for control without recording a fabricated person position."""
+        self._detector_track_id = detector_id
+        if not self._observed_track_id:
+            self._observed_track_id = self._target_person_id or 'person-1'
+        self._last_camera_source_stamp_ns = stamp_ns
+        self._last_camera_seen_s = stamp_ns * 1e-9
+        self._last_precise_camera_position = None
+        self._camera_miss_count = 0
+        self._last_target_received_s = now_s
+        was_tracking = self._state == FollowState.TRACKING
+        self._reset_recovery()
+        self._set_state(FollowState.TRACKING)
+        self._tracking_source = 'bearing' if approach is not None else 'bearing_unknown'
+        self._arm_loss_timer()
+        yaw = math.atan2(ray.y - robot_position.y, ray.x - robot_position.x)
+        self._last_camera_bearing_rad = normalize_angle(yaw - robot_yaw)
+        self._record_observed_bearing(robot_position, robot_yaw, ray)
+        if approach is not None:
+            self._bearing_hold_until_s = None
+            self._apply_tracking_motion(
+                robot_position, approach, now_s, bearing_only=True, source_stamp_ns=stamp_ns,
+            )
+            self._current_distance = None
+        else:
+            # Do not plan from an invented distance. A still-active forward
+            # path may coast briefly using the last real, same-person range.
+            self._path_planner.cancel()
+            self._last_motion_target = None
+            self._last_motion_command = None
+            self._current_distance = None
+            self._reset_tracking_plan_cadence()
+            self._cancel_tracking_retry()
+            self._line_fallback_pending = False
+            self._bearing_hold_until_s = None
+            if (
+                was_tracking and self._nav2.mode == MotionMode.NAVIGATE
+                and self._last_motion_source_stamp_ns is not None
+                and self._last_metric_target_s is not None
+                and self._last_metric_camera_id == detector_id
+                and self._last_target_pose.header.frame_id
+            ):
+                freshness = float(self.get_parameter('camera_lidar_fusion_freshness_s').value)
+                speed = float(self.get_parameter('maximum_person_speed_mps').value)
+                last = self._last_target_pose.pose.position
+                free_range = distance(robot_position, Point2D(last.x, last.y)) - speed * freshness
+                expires = self._last_metric_target_s + freshness
+                if now_s < expires and free_range > (
+                    self._settings.desired_distance_m + self._settings.distance_tolerance_m
+                ):
+                    self._bearing_hold_until_s = expires
+            if self._bearing_hold_until_s is None:
+                self._align_with_target(yaw)
+        self._publish_feedback()
 
     def _observation_is_current(self, stamp_ns: int | None, now_s: float) -> bool:
         """Use the existing loss deadline to reject stale sensor work."""
@@ -940,16 +1037,8 @@ class PersonFollowerNode(Node):
         return self.get_clock().now().nanoseconds
 
     def _is_bearing_only(self, detection: Detection3D) -> bool:
-        """Return whether range is a high-variance depth lower bound."""
-        variance = max(
-            (
-                float(result.pose.covariance[14])
-                for result in detection.results
-                if result.hypothesis.class_id == 'person'
-            ),
-            default=0.0,
-        )
-        return variance >= float(
+        """Return whether the ray has uncertain or unknown metric range."""
+        return _range_variance(detection) >= float(
             self.get_parameter('bearing_only_variance_threshold_m2').value
         )
 
@@ -963,6 +1052,22 @@ class PersonFollowerNode(Node):
             )
             return
         self._latest_global_costmap = grid
+
+    def _on_localization_state(self, message: String) -> None:
+        try:
+            state = json.loads(message.data)
+        except ValueError:
+            return
+        if not isinstance(state, dict):
+            return
+        self._local_only = state.get('local_only') is True
+        source = (state.get('source'), state.get('map'))
+        if source != self._map_source:
+            # Tracks and cached costmaps use the previous map's coordinates.
+            self._map_source = source
+            self._obstacle_tracker.reset()
+            self._last_lidar_input_stamp_s = None
+            self._latest_global_costmap = None
 
     def _on_lidar_clusters(self, message: LidarClusterArray) -> None:
         """Track compact map-frame clusters produced by the C++ front end."""
@@ -989,10 +1094,14 @@ class PersonFollowerNode(Node):
         stamp_s = _stamp_seconds(message.header.stamp)
         if stamp_s <= 0.0:
             stamp_s = self._now_seconds()
+        previous_stamp = self._last_lidar_input_stamp_s
+        if previous_stamp is not None and stamp_s <= previous_stamp:
+            return
+        self._last_lidar_input_stamp_s = stamp_s
         source_stamp_ns = _stamp_nanoseconds(message.header.stamp)
         if source_stamp_ns <= 0:
             source_stamp_ns = self.get_clock().now().nanoseconds
-        fresh_camera_position = self._fresh_precise_camera_position()
+        fresh_camera_position = self._fresh_precise_camera_position(stamp_s)
         gate_center = (
             fresh_camera_position
             if fresh_camera_position is not None
@@ -1066,12 +1175,20 @@ class PersonFollowerNode(Node):
                 for cluster in clusters
                 if distance(cluster.position, gate_center) <= gate_m
             ]
-        labeled = self._obstacle_tracker.update(clusters, stamp_s)
+        had_lidar_prediction = (
+            self._state == FollowState.RECOVERING
+            and self._target_mode == FollowPerson.Goal.VISIBLE_PERSON
+            and self._obstacle_tracker.target_prediction_valid_until is not None
+        )
+        labeled = self._obstacle_tracker.update(
+            clusters, stamp_s, split_assignment=self._local_only,
+        )
         reassociated = None
-        if labeled is None:
-            # A track measured in this scan already carries the camera-backed
-            # person label. Never replace that valid observation merely
-            # because another moving cluster also exists nearby.
+        # An unlabeled cluster is not proof the current visible person is
+        # still present. Do not postpone its reset by guessing a replacement.
+        # Preserve the legacy fallback for registered targets on saved maps.
+        if (labeled is None and not self._local_only
+                and self._target_mode == FollowPerson.Goal.REGISTERED_PERSON):
             reassociated = self._rebind_unique_moving_lidar_target(stamp_s)
             if reassociated is not None:
                 labeled = reassociated
@@ -1083,26 +1200,41 @@ class PersonFollowerNode(Node):
             and labeled is not None
             and labeled.track.confirmed
         ):
-            if not self._accept_lidar_proximity(
-                labeled,
-                source_stamp_ns,
+            # While RGB confirms only a bearing, its callback checks this
+            # labeled track against the ray before using it for translation.
+            if self._tracking_source == 'bearing_unknown' or not self._accept_lidar_proximity(
+                labeled, source_stamp_ns,
             ):
                 self._accept_lidar_continuation(
                     labeled,
                     source_stamp_ns,
                     allow_camera_negative_rebind=reassociated is not None,
                 )
+        if (had_lidar_prediction
+                and self._obstacle_tracker.target_prediction_valid_until is None):
+            # A track can exceed the scan-miss budget before its time limit.
+            self._check_visible_target_loss(self._now_seconds())
 
-    def _fresh_precise_camera_position(self) -> Point2D | None:
+    def _fusion_stamps_match(self, lidar_s: float, camera_s: float) -> bool:
+        freshness = float(self.get_parameter('camera_lidar_fusion_freshness_s').value)
+        # Limit time skew by the distance a person could travel through the
+        # spatial gate; also reject an old scan if readings stopped arriving.
+        maximum_skew = min(
+            freshness,
+            float(self.get_parameter('camera_label_gate_m').value)
+            / float(self.get_parameter('maximum_person_speed_mps').value),
+        )
+        return (abs(lidar_s - camera_s) <= maximum_skew
+                and self._now_seconds() - lidar_s <= freshness)
+
+    def _fresh_precise_camera_position(self, lidar_s: float) -> Point2D | None:
         """Return an unfiltered RGB-D point only while it is current."""
         if (
             self._last_precise_camera_position is None
             or self._last_camera_seen_s is None
         ):
             return None
-        if self._now_seconds() - self._last_camera_seen_s > float(
-            self.get_parameter('camera_lidar_fusion_freshness_s').value
-        ):
+        if not self._fusion_stamps_match(lidar_s, self._last_camera_seen_s):
             return None
         return self._last_precise_camera_position
 
@@ -1115,14 +1247,26 @@ class PersonFollowerNode(Node):
         self,
         robot_position: Point2D,
         camera_position: Point2D,
+        observation_s: float,
+        *,
+        established_id: str | None = None,
     ) -> tuple[TrackedObstacle, Point2D] | None:
         """Select one current person cluster and fuse its range with RGB."""
         maximum_padding_m = float(
             self.get_parameter('camera_lidar_extent_padding_m').value
         )
         candidates = []
+        selected = self._obstacle_tracker.target
         for track in self._obstacle_tracker.tracks:
-            if not track.confirmed or track.misses != 0:
+            if (
+                not track.confirmed or track.misses != 0
+                or not self._fusion_stamps_match(track.stamp_seconds, observation_s)
+            ):
+                continue
+            if established_id is not None and (
+                selected is None or selected.detector_track_id != established_id
+                or selected.track.track_id != track.track_id
+            ):
                 continue
             fused = fuse_camera_bearing_with_lidar_range(
                 robot_position,
@@ -1130,7 +1274,7 @@ class PersonFollowerNode(Node):
                 track.position,
                 float(self.get_parameter('camera_label_gate_m').value)
                 + min(maximum_padding_m, 0.5 * track.extent_m),
-                float(
+                None if established_id is not None else float(
                     self.get_parameter('camera_lidar_range_gate_m').value
                 ),
             )
@@ -1147,7 +1291,16 @@ class PersonFollowerNode(Node):
             )
         if not candidates:
             return None
-        _, _, _, track, fused = min(candidates)
+        best = min(candidates)
+        if selected is not None and established_id is None:
+            margin = float(self.get_parameter('camera_rebind_margin_m').value)
+            current = next((item for item in candidates if item[2] == selected.track.track_id),
+                           None)
+            if current is not None and current[0] <= best[0] + margin and current[1] <= (
+                best[1] + margin
+            ):
+                best = current
+        _, _, _, track, fused = best
         return track, fused
 
     def _lidar_candidate_center(self, stamp_s: float) -> Point2D | None:
@@ -1360,7 +1513,7 @@ class PersonFollowerNode(Node):
             )
             return False
         control_position = labeled.track.position
-        fresh_camera_position = self._fresh_precise_camera_position()
+        fresh_camera_position = self._fresh_precise_camera_position(labeled.stamp_seconds)
         if fresh_camera_position is not None:
             fused = fuse_camera_bearing_with_lidar_range(
                 robot_position,
@@ -1379,8 +1532,9 @@ class PersonFollowerNode(Node):
                     self.get_parameter('camera_lidar_range_gate_m').value
                 ),
             )
-            if fused is not None:
-                control_position = fused
+            if fused is None:
+                return False
+            control_position = fused
         target_distance = distance(robot_position, control_position)
         if target_distance > float(
             self.get_parameter('lidar_proximity_control_distance_m').value
@@ -1499,6 +1653,9 @@ class PersonFollowerNode(Node):
             target_position,
             self._last_target_height,
         )
+        self._last_metric_camera_id = self._detector_track_id
+        self._last_metric_target_s = source_stamp_ns * 1e-9 if source_stamp_ns else now_s
+        self._bearing_hold_until_s = None
         self._target_pose_publisher.publish(self._last_target_pose)
         recovering = self._state == FollowState.RECOVERING
         if recovering:
@@ -1533,9 +1690,37 @@ class PersonFollowerNode(Node):
         minimum_confidence = float(
             self.get_parameter('minimum_confidence').value
         )
+        acquisition_confidence = float(self.get_parameter('acquisition_minimum_confidence').value)
+        preferred_id = self._detector_track_id or ''
+        stamp_s = _stamp_seconds(message.header.stamp) or self._now_seconds()
+        horizon = float(self.get_parameter('prediction_horizon_s').value)
+        predicted = self._camera_estimator.predict(stamp_s, horizon)
+        maximum_residual = math.inf
+        if preferred_id:
+            labeled = self._obstacle_tracker.target
+            estimate = self._camera_estimator.estimate
+            reference_s = estimate.stamp_seconds if estimate is not None else None
+            if (
+                labeled is not None and labeled.detector_track_id == preferred_id
+                and labeled.track.misses == 0
+                and self._fusion_stamps_match(labeled.stamp_seconds, stamp_s)
+            ):
+                dt = stamp_s - labeled.stamp_seconds
+                predicted = Point2D(
+                    labeled.track.position.x + labeled.track.velocity.x * dt,
+                    labeled.track.position.y + labeled.track.velocity.y * dt,
+                )
+                reference_s = labeled.stamp_seconds
+            elapsed = max(0.0, stamp_s - reference_s) if reference_s is not None else 0.0
+            maximum_residual = min(
+                float(self.get_parameter('lidar_reassociation_max_distance_m').value),
+                float(self.get_parameter('camera_label_gate_m').value)
+                + elapsed * float(self.get_parameter('maximum_person_speed_mps').value),
+            )
         candidates = []
         poses = {}
         transforms = {}
+        ray_origin = None
         for index, detection in enumerate(message.detections):
             if (
                 self._target_mode == FollowPerson.Goal.REGISTERED_PERSON
@@ -1552,6 +1737,10 @@ class PersonFollowerNode(Node):
             )
             if score < minimum_confidence:
                 continue
+            if score < acquisition_confidence and (
+                not preferred_id or detection.id != preferred_id
+            ):
+                continue
             try:
                 pose = self._target_in_global_frame(message, detection, transforms)
             except TransformException as error:
@@ -1562,6 +1751,13 @@ class PersonFollowerNode(Node):
                     f'{error}',
                 )
                 continue
+            is_ray = preferred_id and self._is_bearing_only(detection)
+            if is_ray and ray_origin is None:
+                try:
+                    ray_origin, _ = self._robot_pose()
+                except TransformException:
+                    self._detection_transform_pending = True
+                    continue
             candidates.append(
                 TargetCandidate(
                     source_index=index,
@@ -1571,39 +1767,34 @@ class PersonFollowerNode(Node):
                     ),
                     confidence=score,
                     observed_track_id=detection.id,
+                    ray_origin=ray_origin if is_ray else None,
                 )
             )
             poses[index] = pose
 
-        now_s = self._now_seconds()
-        predicted = self._camera_estimator.predict(
-            now_s,
-            float(self.get_parameter('prediction_horizon_s').value),
-        )
-        robot_position = None
-        if predicted is None and len(candidates) > 1:
-            robot_pose_fn = getattr(self, '_robot_pose', None)
-            if callable(robot_pose_fn):
-                try:
-                    robot_position, _ = robot_pose_fn()
-                except TransformException:
-                    robot_position = None
         selected = select_target_candidate(
-            candidates,
-            predicted,
-            robot_position=robot_position,
-            preferred_track_id=getattr(self, '_detector_track_id', None),
+            candidates, predicted, preferred_track_id=preferred_id,
+            maximum_residual_m=maximum_residual,
         )
         if selected is None:
+            self._pending_camera_identity = None
             return None
 
-        previous_id = self._detector_track_id
-        if previous_id and previous_id != selected.observed_track_id:
+        if preferred_id and preferred_id != selected.observed_track_id:
+            pending = self._pending_camera_identity
+            if pending is None or pending[0] != selected.observed_track_id:
+                self._pending_camera_identity = (selected.observed_track_id, stamp_s)
+                return None
+            if stamp_s <= pending[1]:
+                return None
+            if not self._observation_is_current(round(pending[1] * 1e9), stamp_s):
+                self._pending_camera_identity = (selected.observed_track_id, stamp_s)
+                return None
             self.get_logger().info(
-                f'Detector track changed {previous_id} -> '
-                f'{selected.observed_track_id or "unknown"}; continuing '
-                'with the camera-observed person'
+                f'Confirmed detector track transition {preferred_id} -> '
+                f'{selected.observed_track_id or "unknown"}'
             )
+        self._pending_camera_identity = None
         return (
             message.detections[selected.source_index],
             poses[selected.source_index],
@@ -1708,7 +1899,7 @@ class PersonFollowerNode(Node):
                 self.get_parameter('approach_speed_threshold_mps').value
             ),
         )
-        self._current_distance = decision.goal.target_distance
+        self._current_distance = None if bearing_only else decision.goal.target_distance
         previous_command = self._last_motion_command
         if decision.command != previous_command:
             self._reset_tracking_plan_cadence()
@@ -1822,6 +2013,17 @@ class PersonFollowerNode(Node):
     def _request_retreat(self, robot_position, decision, recovery: bool) -> None:
         """Back straight away with Nav2's BackUp behavior, not a reverse path."""
         self._path_planner.cancel()
+        try:
+            _, heading = self._robot_pose()
+        except TransformException:
+            heading = None
+        if heading is None or abs(normalize_angle(decision.goal.yaw - heading)) >= math.pi / 2:
+            # BackUp runs along body -x, not opposite an arbitrary target bearing.
+            # With no reliable heading or a person behind us, stop the motion.
+            self._nav2.cancel()
+            self._last_goal_position = None
+            self._remaining_travel_distance_m = 0.0
+            return
         needed = distance(robot_position, decision.goal.position)
         tolerance = self._settings.distance_tolerance_m
         remaining = self._backup_target_m - self._backup_traveled_m
@@ -1870,6 +2072,7 @@ class PersonFollowerNode(Node):
     def _reset_goal_pullback(self) -> None:
         self._goal_pullback_m = 0.0
         self._goal_pullback_anchor = None
+        self._standoff_blocked_at = None
 
     def _update_goal_pullback(self, target_position: Point2D) -> None:
         """Forget the pullback once the person has clearly left the failed spot."""
@@ -1878,6 +2081,11 @@ class PersonFollowerNode(Node):
             self.get_parameter('goal_pullback_step_m').value
         ):
             self._reset_goal_pullback()
+        blocked = self._standoff_blocked_at
+        if blocked is not None and distance(blocked, target_position) > (
+            self._settings.distance_tolerance_m
+        ):
+            self._standoff_blocked_at = None
 
     def _raise_goal_pullback(self, target_position: Point2D) -> bool:
         """Step the goal one planner tolerance toward the robot; False at the standoff."""
@@ -1919,8 +2127,31 @@ class PersonFollowerNode(Node):
         self, robot_position, target_position, decision, recovery,
         plan_source, plan_source_stamp_ns, plan_generation,
     ) -> None:
-        """Plan on the robot's side of the observed person, without lookahead."""
+        """Prefer the standoff in a clear corridor, otherwise keep the existing detour."""
         goal_position = self._pulled_back_goal(robot_position, target_position)
+        grid = self._latest_global_costmap
+        direct = False
+        if (
+            not recovery and plan_source != 'bearing' and self._standoff_blocked_at is None
+            and grid is not None
+            and 0.0 <= self._now_seconds() - grid.stamp_seconds
+            <= 2.0 * self._settings.observation_loss_debounce_s
+        ):
+            standoff = decision.goal.position
+            endpoint = find_reachable_approach_goal(
+                grid, robot_position, standoff, int(self.get_parameter('goal_maximum_cost').value),
+            )
+            direct = endpoint is not None and distance(endpoint, standoff) <= 1e-6
+            if direct:
+                goal_position = standoff
+        plan_key = None
+        if not recovery and grid is not None:
+            plan_key = (grid.stamp_seconds, goal_position, target_position, decision.goal.yaw)
+            if (
+                self._nav2.mode == MotionMode.NAVIGATE and not self._nav2.stopping
+                and self._last_plan_key == plan_key
+            ):
+                return
         final_pose = PoseStamped()
         final_pose.header.frame_id = self._global_frame
         final_pose.header.stamp = self.get_clock().now().to_msg()
@@ -1947,6 +2178,8 @@ class PersonFollowerNode(Node):
                 source_stamp_ns,
                 started_ns,
                 generation,
+                direct_standoff=direct,
+                plan_key=plan_key,
             ),
             timeout_seconds=float(self.get_parameter('nav2_planning_timeout_s').value),
         ):
@@ -2049,6 +2282,9 @@ class PersonFollowerNode(Node):
         planning_started_ns: int,
         planning_generation: int,
         recovery_phase: str | None = None,
+        *,
+        direct_standoff: bool = False,
+        plan_key=None,
     ) -> None:
         """Dispatch a standoff route or refresh the current recovery waypoint."""
         planning_finished_ns = _monotonic_nanoseconds()
@@ -2075,6 +2311,10 @@ class PersonFollowerNode(Node):
             )
             if recovery:
                 self._schedule_recovery_navigation_retry()
+            elif direct_standoff and not detail.startswith(PATH_TIMEOUT_PREFIX):
+                self._standoff_blocked_at = target_position
+                self._cancel_tracking_retry()
+                self._plan_latest_observation_if_pending(-1)
             elif (
                 path is None
                 and not detail.startswith(PATH_TIMEOUT_PREFIX)
@@ -2118,6 +2358,7 @@ class PersonFollowerNode(Node):
             recovery,
         ):
             if not recovery:
+                self._last_plan_key = plan_key
                 self._plan_latest_observation_if_pending(
                     planning_generation
                 )
@@ -2144,6 +2385,19 @@ class PersonFollowerNode(Node):
         recovery: bool,
     ) -> bool:
         """Send one already computed route to Nav2 FollowPath."""
+        if self._nav2.mode == MotionMode.NAVIGATE and not self._nav2.stopping:
+            previous = self._dispatched_route
+            grid = self._latest_global_costmap
+            if (
+                previous is not None and previous[1] == recovery and grid is not None
+                and reuses_route(
+                    previous[0], path, 0.5 * grid.resolution,
+                    float(self.get_parameter('alignment_angle_tolerance_rad').value),
+                )
+            ):
+                # The planner just confirmed the remaining route. Reusing the
+                # running goal avoids resetting Nav2's goal checker and DWB critics.
+                return True
         if not self._nav2.follow_path(
             path,
             str(self.get_parameter('tracking_controller_id').value),
@@ -2159,6 +2413,7 @@ class PersonFollowerNode(Node):
         self._cancel_tracking_retry()
         self._remaining_travel_distance_m = travel_distance_m
         self._last_goal_position = waypoint_position
+        self._dispatched_route = (path, recovery)
         self._navigation_failure_count = 0
         self._goal_dispatch_count += 1
         self._publish_command_trace(
@@ -2222,7 +2477,7 @@ class PersonFollowerNode(Node):
                 and self._alignment_target_yaw is not None
                 and abs(normalize_angle(
                     target_yaw - self._alignment_target_yaw
-                )) <= tolerance
+                )) <= 2.0 * tolerance
             )
             if not same_heading:
                 self._alignment_target_yaw = None
@@ -2254,7 +2509,7 @@ class PersonFollowerNode(Node):
             self._loss_timer.reset()
 
     def _on_loss_timer(self) -> None:
-        """Enter recovery once after the latest observation deadline."""
+        """Recover briefly, then release a lost visible person within the same goal."""
         self._loss_timer.cancel()
         settings = self._settings
         if (
@@ -2264,12 +2519,54 @@ class PersonFollowerNode(Node):
         ):
             return
         now_s = self._now_seconds()
-        if now_s - self._last_target_received_s < settings.observation_loss_debounce_s:
-            self._arm_loss_timer()
-            return
         if self._state == FollowState.TRACKING:
+            if now_s - self._last_target_received_s < settings.observation_loss_debounce_s:
+                self._arm_loss_timer()
+                return
             self._begin_loss_recovery(now_s)
             self._publish_feedback()
+        self._check_visible_target_loss(now_s)
+
+    def _check_visible_target_loss(self, now_s: float) -> None:
+        """Count loss only after the selected person's backed predictions end."""
+        if (self._state != FollowState.RECOVERING
+                or self._target_mode != FollowPerson.Goal.VISIBLE_PERSON):
+            return
+        estimate = self._camera_estimator.estimate
+        camera_until = (
+            estimate.stamp_seconds + float(self.get_parameter('prediction_horizon_s').value)
+            if estimate is not None else -math.inf
+        )
+        lidar_until = self._obstacle_tracker.target_prediction_valid_until
+        prediction_until = max(camera_until, lidar_until if lidar_until is not None else -math.inf)
+        if prediction_until > now_s:
+            self._visible_target_missing_since_s = None
+            self._loss_timer.timer_period_ns = max(1, round((prediction_until - now_s) * 1e9))
+            self._loss_timer.reset()
+            return
+
+        if self._visible_target_missing_since_s is None:
+            self._visible_target_missing_since_s = now_s
+        forget_s = float(self.get_parameter('visible_target_forget_s').value)
+        remaining_s = self._visible_target_missing_since_s + forget_s - now_s
+        if remaining_s > 0.0:
+            self._loss_timer.timer_period_ns = max(1, round(remaining_s * 1e9))
+            self._loss_timer.reset()
+            return
+
+        # Nav2 holds ownership of any canceled motion until it actually ends;
+        # neither a stale result nor a pending scan should move the next target.
+        self._nav2.cancel()
+        self._path_planner.cancel()
+        self._motion_generation += 1
+        self._reset_tracked_target()
+        self._last_camera_source_stamp_ns = round(now_s * 1e9)
+        self._set_state(FollowState.IDLE)
+        self._publish_track_markers()
+        self._publish_feedback()
+        self.get_logger().info(
+            f'No visible-person observation or valid prediction for {forget_s:.1f} s; '
+            'waiting for a new person')
 
     def _reset_tracking_plan_cadence(self) -> None:
         """Discard deferred work when motion/state changes, not sensor updates."""
@@ -2307,11 +2604,22 @@ class PersonFollowerNode(Node):
         if self._active_goal is None:
             return
         if self._state == FollowState.TRACKING:
+            if self._bearing_hold_until_s is not None:
+                if self._now_seconds() >= self._bearing_hold_until_s:
+                    self._bearing_hold_until_s = None
+                    self._nav2.cancel()
+                return
             # Source age is checked again; a timer cannot create observations.
             self._plan_latest_observation_if_pending(-1)
         elif self._state == FollowState.RECOVERING:
             if self._path_planner.busy or not self._recovery_retry_timer.is_canceled():
                 return
+            grid = self._latest_global_costmap
+            if (
+                self._nav2.mode == MotionMode.NAVIGATE and grid is not None
+                and grid.stamp_seconds == self._recovery_plan_grid_stamp_s
+            ):
+                return  # The frozen destination and the planning grid are unchanged.
             if self._recovery_phase == RecoveryPhase.FINISHING_WAYPOINT:
                 if self._last_goal_position is not None:
                     self._request_recovery_path(self._last_goal_position)
@@ -2409,9 +2717,11 @@ class PersonFollowerNode(Node):
 
     def _reset_recovery(self) -> None:
         """Forget loss recovery as soon as a sensor target is visible."""
+        self._visible_target_missing_since_s = None
         self._recovery_retry_timer.cancel()
         self._recovery_path_requested = False
         self._recovery_navigation_active = False
+        self._recovery_plan_grid_stamp_s = None
         self._recovery_scan_started = False
         self._recovery_direction_target = None
         self._recovery_last_position = None
@@ -2451,8 +2761,14 @@ class PersonFollowerNode(Node):
         # Only the label changes here. The green point itself remains the
         # exact sensor-resolved point already stored in `_last_target_pose`.
         self._publish_track_markers()
+        if self._recovery_last_position is None:
+            # A bearing-only target has no last metric position to travel to.
+            self._start_recovery_scan()
+            return
         if self._nav2.mode == MotionMode.NAVIGATE:
             self._recovery_phase = RecoveryPhase.FINISHING_WAYPOINT
+            grid = self._latest_global_costmap
+            self._recovery_plan_grid_stamp_s = grid.stamp_seconds if grid is not None else None
             self._set_state(FollowState.RECOVERING)
             self.get_logger().info(
                 'Person lost; keeping the current Nav2 waypoint unchanged'
@@ -2579,6 +2895,8 @@ class PersonFollowerNode(Node):
             timeout_seconds=float(self.get_parameter('nav2_planning_timeout_s').value),
         ):
             self._recovery_path_requested = True
+            grid = self._latest_global_costmap
+            self._recovery_plan_grid_stamp_s = grid.stamp_seconds if grid is not None else None
             return
         self._warn_periodically(
             'recovery_planner_unavailable',
@@ -2689,6 +3007,8 @@ class PersonFollowerNode(Node):
         detail: str,
     ) -> None:
         if mode == MotionMode.NAVIGATE:
+            self._dispatched_route = None
+            self._last_plan_key = None
             if (
                 self._state == FollowState.RECOVERING
                 and self._recovery_phase
@@ -2988,6 +3308,7 @@ class PersonFollowerNode(Node):
         self._target_person_id = ''
         self._observed_track_id = ''
         self._detector_track_id = ''
+        self._pending_camera_identity = None
         self._obstacle_tracker.clear_selection()
         self._camera_estimator.reset()
         self._last_target_received_s = None
@@ -3000,6 +3321,10 @@ class PersonFollowerNode(Node):
         self._camera_miss_count = 0
         self._last_precise_camera_position = None
         self._last_lidar_stamp_s = None
+        self._last_lidar_input_stamp_s = None
+        self._last_metric_camera_id = ''
+        self._last_metric_target_s = None
+        self._bearing_hold_until_s = None
         self._last_goal_position = None
         self._last_motion_target = None
         self._last_motion_velocity = None

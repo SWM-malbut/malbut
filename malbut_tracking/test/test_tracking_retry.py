@@ -41,6 +41,7 @@ def _follower():
         _next_tracking_plan_ns=0, _line_fallback_immediate=False,
         _line_fallback_pending=False,
         _goal_pullback_m=0.0, _goal_pullback_anchor=None,
+        _standoff_blocked_at=None,
         _nav2=Mock(mode=MotionMode.NAVIGATE), _path_planner=Mock(busy=False),
         _request_tracking_path=Mock(), _request_line_fallback=Mock(),
         _request_retreat=Mock(),

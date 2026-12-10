@@ -64,6 +64,7 @@ export const ZONE_BEHAVIORS = ["restricted", "avoid", "allow"] as const;
 const MAX_ZONES = 64;
 const MAX_ZONE_POINTS = 64;
 const MAP_FILE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\.ya?ml$/;
+export const BLANK_MAP_ID = "@blank";
 
 export type RobotOperation = "start" | "finish" | "cancel" |
   "runtime_start" | "runtime_stop" | "mission_start" | "mission_cancel" |
@@ -112,7 +113,7 @@ export function parseRobotCommand(value: unknown): {
       return { operation, payload };
     }
     return payload.mode === "navigation" && Object.keys(payload).length === 2 &&
-      typeof payload.map === "string" && MAP_FILE.test(payload.map)
+      typeof payload.map === "string" && (payload.map === BLANK_MAP_ID || MAP_FILE.test(payload.map))
       ? { operation, payload } : null;
   }
   if (operation === "mission_start") {

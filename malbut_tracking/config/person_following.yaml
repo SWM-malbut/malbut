@@ -30,7 +30,8 @@ person_follower:
     odometry_frame: odom
     robot_frame: base_footprint
 
-    minimum_confidence: 0.20
+    minimum_confidence: 0.20  # Continue an already selected camera track.
+    acquisition_minimum_confidence: 0.50  # Matches the public detector floor.
     # RGB-D supplies the authoritative visible-person identity and bearing.
     # After association, continuously observed LiDAR supplies metric planar
     # position without an unrelated camera-age cutoff.
@@ -116,6 +117,9 @@ person_follower:
     # Brief delivery gaps are debounced before the ordered recovery begins.
     # Once acquired, explicit client cancellation is the only normal stop.
     observation_loss_debounce_s: 0.75
+    # Time without an observation or a valid prediction before a visible-person goal
+    # waits for a new person. Registered goals keep searching their own ID.
+    visible_target_forget_s: 3.0
     # The camera's 74-degree horizontal field of view has a roughly
     # 37-degree half-angle. Turn at least 40 degrees toward the exit side so
     # a stale map estimate cannot reduce reacquisition to a tiny correction.

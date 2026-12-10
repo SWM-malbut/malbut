@@ -1,8 +1,10 @@
 """Project shared person identity observations using aligned RGB-D data."""
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import math
 import sys
+from threading import Lock
 import time
 from typing import Dict, Optional, Tuple
 
@@ -19,7 +21,7 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, CompressedImage, Image
-from std_msgs.msg import Bool
+from std_msgs.msg import Bool, Header
 from std_srvs.srv import SetBool
 from tf2_ros import Buffer, TransformException, TransformListener
 from vision_msgs.msg import (
@@ -35,7 +37,7 @@ from .depth.projector import (
     project_pixel,
     projected_box_size,
 )
-from .depth.roi_depth import estimate_roi_depth
+from .depth.roi_depth import classify_roi_depth
 from .depth.timing import CameraTiming
 
 
@@ -81,15 +83,18 @@ def transform_point(
 
 @dataclass(frozen=True)
 class AlignedImages:
-    """Hold an aligned RGB-D pair under the original RGB timestamp."""
+    """Retain RGB pixels only if requested by a preview consumer."""
 
-    rgb: Image
+    header: Header
+    width: int
+    height: int
     depth: Image
+    rgb: Optional[Image] = None
 
-    @property
-    def header(self):
-        """Expose the source header for the ROS exact-time synchronizer."""
-        return self.rgb.header
+    @classmethod
+    def capture(cls, rgb: Image, depth: Image, retain_rgb: bool):
+        """Key the RGB-D pair by the original RGB stamp."""
+        return cls(rgb.header, rgb.width, rgb.height, depth, rgb if retain_rgb else None)
 
 
 class PersonLocalizerNode(Node):
@@ -105,9 +110,7 @@ class PersonLocalizerNode(Node):
         self._camera_info: Optional[CameraInfo] = None
         self._warning_times: Dict[str, int] = {}
         self._output_frame = self.get_parameter('output_frame').value
-        self._max_people_per_frame = int(
-            self.get_parameter('max_people_per_frame').value
-        )
+        self._max_people_per_frame = self.get_parameter('max_people_per_frame').value
         self._tf_buffer = Buffer()
         self._tf_listener = (TransformListener(self._tf_buffer, self)
                              if self._output_frame else None)
@@ -131,6 +134,10 @@ class PersonLocalizerNode(Node):
         )
         self._debug_publisher = None
         self._compressed_debug_publisher = None
+        self._debug_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='preview')
+        self._debug_job = None
+        self._debug_lock = Lock()
+        self._debug_epoch = 0
         debug_transport = self.get_parameter('debug_image_transport').value
         if debug_transport in {'raw', 'both'}:
             self._debug_publisher = self.create_publisher(
@@ -184,6 +191,8 @@ class PersonLocalizerNode(Node):
         if enabled == self._processing_enabled:
             return
         self._processing_enabled = enabled
+        with self._debug_lock:
+            self._debug_epoch += 1
         if not enabled and self._tf_listener is not None:
             self._tf_listener.unregister()
             self._tf_listener = None
@@ -229,7 +238,7 @@ class PersonLocalizerNode(Node):
             'yolo_processing_trace_topic': '/perception/yolo_processing_trace',
             'projection_frame': '',
             'output_frame': '',
-            'opencv_num_threads': 2,
+            'opencv_num_threads': 4,
             'max_people_per_frame': 0,
             'depth_roi_scale': 0.45,
             'minimum_depth_m': 0.30,
@@ -264,9 +273,9 @@ class PersonLocalizerNode(Node):
         ):
             if self.get_parameter(name).value < 1:
                 raise ValueError(f'{name} must be positive')
+        minimum = self.get_parameter('minimum_depth_m').value
         if self.get_parameter('max_people_per_frame').value < 0:
             raise ValueError('max_people_per_frame must be nonnegative')
-        minimum = self.get_parameter('minimum_depth_m').value
         maximum = self.get_parameter('maximum_depth_m').value
         if not all(math.isfinite(v) for v in (minimum, maximum)) or (
             minimum < 0.0 or maximum <= minimum
@@ -286,7 +295,16 @@ class PersonLocalizerNode(Node):
     def _on_aligned_images(self, rgb: Image, depth: Image) -> None:
         if not self._processing_enabled:
             return
-        self._aligned_images.signalMessage(AlignedImages(rgb, depth))
+        self._aligned_images.signalMessage(
+            AlignedImages.capture(rgb, depth, self._preview_requested()),
+        )
+
+    def _preview_requested(self) -> bool:
+        """Avoid buffering pixels or rendering when there is no viewer."""
+        return self.get_parameter('publish_debug_image').value and any(
+            publisher is not None and publisher.get_subscription_count()
+            for publisher in (self._debug_publisher, self._compressed_debug_publisher)
+        )
 
     def _on_yolo_trace(self, trace: SensorProcessingTrace) -> None:
         if not self._processing_enabled:
@@ -322,68 +340,82 @@ class PersonLocalizerNode(Node):
                 if detection.results
                 and detection.results[0].hypothesis.class_id == 'person'
             ]
-            max_people = getattr(self, '_max_people_per_frame', 0)
-            if max_people > 0 and len(people) > max_people:
-                people.sort(
-                    key=lambda item: (
-                        -(item.bbox.width * item.bbox.height),
-                        -item.score,
-                    )
-                )
-                people = people[:max_people]
-            depth = np.asarray(self._bridge.imgmsg_to_cv2(
-                images.depth, desired_encoding='passthrough',
-            ))
-            rgb = images.rgb
-            estimates = {}
+            limit = getattr(self, '_max_people_per_frame', 0)
+            if 0 < limit < len(people):
+                people.sort(key=lambda person: (
+                    -(person.bbox.width * person.bbox.height), -person.score,
+                ))
+                people = people[:limit]
+            depth = (
+                np.asarray(self._bridge.imgmsg_to_cv2(
+                    images.depth, desired_encoding='passthrough',
+                ))
+                if people else np.empty((0, 0), dtype=np.float32)
+            )
+            preview_ranges = {} if images.rgb is not None and self._preview_requested() else None
             output = self._make_detections_3d(
-                rgb, images.depth, (rgb.height, rgb.width, 3), depth, people,
-                estimates_out=estimates,
+                images, images.depth, (images.height, images.width, 3), depth, people,
+                preview_ranges,
             )
             self._detections_3d_publisher.publish(output)
             published_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
-            complete = self._timing.published(rgb.header.stamp, published_ns)
+            complete = self._timing.published(images.header.stamp, published_ns)
             if complete is not None:
                 self._processing_trace_publisher.publish(complete)
             self._publish_health(True)
-            if self.get_parameter('publish_debug_image').value:
-                bgr = self._bridge.imgmsg_to_cv2(
-                    rgb, desired_encoding='bgr8',
-                )
-                self._publish_debug(
-                    rgb, images.depth, bgr, depth, people, estimates=estimates,
-                )
+            if preview_ranges is not None:
+                self._queue_debug(images.rgb, people, preview_ranges)
         except (CvBridgeError, RuntimeError, ValueError, cv2.error) as error:
             self._publish_health(False)
             self._warn_periodically(
                 'processing', f'Person localization frame failed: {error}',
             )
 
-    def _publish_debug(
-        self, rgb_message, depth_message, bgr, depth, people, *,
-        estimates=None,
-    ):
-        debug_image = self._draw_debug_image(
-            bgr, depth, depth_message.encoding, people, estimates=estimates,
+    def _queue_debug(self, rgb, people, ranges):
+        """Drop preview work when busy; never stall tracking for an image."""
+        if self._debug_job is not None and not self._debug_job.done():
+            return
+        raw, compressed = (
+            publisher if publisher is not None and publisher.get_subscription_count() else None
+            for publisher in (self._debug_publisher, self._compressed_debug_publisher)
         )
-        if self._debug_publisher is not None:
-            debug_message = self._bridge.cv2_to_imgmsg(
-                debug_image, encoding='bgr8',
+        if raw is not None or compressed is not None:
+            self._debug_job = self._debug_worker.submit(
+                self._publish_debug, rgb, people, ranges, raw, compressed,
+                self.get_parameter('debug_jpeg_quality').value, self._debug_epoch,
             )
-            debug_message.header = rgb_message.header
-            self._debug_publisher.publish(debug_message)
-        if self._compressed_debug_publisher is not None:
-            quality = self.get_parameter('debug_jpeg_quality').value
-            success, encoded = cv2.imencode(
-                '.jpg', debug_image, [cv2.IMWRITE_JPEG_QUALITY, quality],
-            )
-            if not success:
-                raise RuntimeError('debug JPEG encoding failed')
-            compressed = CompressedImage()
-            compressed.header = rgb_message.header
-            compressed.format = 'jpeg'
-            compressed.data = encoded.tobytes()
-            self._compressed_debug_publisher.publish(compressed)
+
+    def _publish_debug(self, rgb, people, ranges, raw, compressed, quality, epoch):
+        try:
+            bgr = self._bridge.imgmsg_to_cv2(rgb, desired_encoding='bgr8')
+            debug_image = self._draw_debug_image(bgr, people, ranges)
+            if raw is not None:
+                debug_message = self._bridge.cv2_to_imgmsg(debug_image, encoding='bgr8')
+                debug_message.header = rgb.header
+            if compressed is not None:
+                success, encoded = cv2.imencode(
+                    '.jpg', debug_image, [cv2.IMWRITE_JPEG_QUALITY, quality],
+                )
+                if not success:
+                    raise RuntimeError('debug JPEG encoding failed')
+                jpeg = CompressedImage(header=rgb.header, format='jpeg', data=encoded.tobytes())
+            with self._debug_lock:
+                if epoch != self._debug_epoch:
+                    return
+                if raw is not None:
+                    raw.publish(debug_message)
+                if compressed is not None:
+                    compressed.publish(jpeg)
+        except (CvBridgeError, RuntimeError, ValueError, cv2.error) as error:
+            self.get_logger().warning(f'Person preview frame failed: {error}',
+                                      throttle_duration_sec=5.0)
+
+    def destroy_node(self):
+        """Finish the optional render before destroying its ROS publishers."""
+        with self._debug_lock:
+            self._debug_epoch += 1
+        self._debug_worker.shutdown(cancel_futures=True)
+        return super().destroy_node()
 
     def _on_camera_info(self, message: CameraInfo) -> None:
         try:
@@ -402,13 +434,12 @@ class PersonLocalizerNode(Node):
 
     def _make_detections_3d(
         self,
-        rgb_message: Image,
+        rgb_message: AlignedImages,
         depth_message: Image,
         rgb_shape,
         depth_image: np.ndarray,
         tracks,
-        *,
-        estimates_out: Optional[Dict[int, object]] = None,
+        preview_ranges=None,
     ) -> Detection3DArray:
         output = Detection3DArray()
         output.header.stamp = rgb_message.header.stamp
@@ -426,6 +457,8 @@ class PersonLocalizerNode(Node):
         )
         target_frame = self._output_frame or source_frame
         output.header.frame_id = target_frame
+        if not tracks:
+            return output
         if not source_frame:
             self._warn_periodically(
                 'missing_frame',
@@ -460,24 +493,6 @@ class PersonLocalizerNode(Node):
         depth_height, depth_width = depth_image.shape[:2]
         scale_x = depth_width / float(rgb_width)
         scale_y = depth_height / float(rgb_height)
-        roi_scale = float(self.get_parameter('depth_roi_scale').value)
-        minimum_depth_m = float(self.get_parameter('minimum_depth_m').value)
-        maximum_depth_m = float(self.get_parameter('maximum_depth_m').value)
-        minimum_samples = int(
-            self.get_parameter('minimum_depth_samples').value
-        )
-        fallback_scale = float(
-            self.get_parameter('fallback_depth_scale').value
-        )
-        bearing_fallback = bool(
-            self.get_parameter('enable_bearing_only_fallback').value
-        )
-        bearing_uncertainty_m = float(
-            self.get_parameter('bearing_only_uncertainty_m').value
-        )
-        person_thickness_m = float(
-            self.get_parameter('person_thickness_m').value
-        )
 
         for track in tracks:
             box = track.bbox
@@ -487,28 +502,42 @@ class PersonLocalizerNode(Node):
                 box.right * scale_x,
                 box.bottom * scale_y,
             )
-            estimate = estimate_roi_depth(
+            depth_reading = classify_roi_depth(
                 depth_image,
                 depth_message.encoding,
                 depth_box,
-                roi_scale=roi_scale,
-                minimum_depth_m=minimum_depth_m,
-                maximum_depth_m=maximum_depth_m,
-                minimum_samples=minimum_samples,
-                fallback_scale=fallback_scale,
+                roi_scale=float(self.get_parameter('depth_roi_scale').value),
+                minimum_depth_m=float(
+                    self.get_parameter('minimum_depth_m').value
+                ),
+                maximum_depth_m=float(
+                    self.get_parameter('maximum_depth_m').value
+                ),
+                minimum_samples=int(
+                    self.get_parameter('minimum_depth_samples').value
+                ),
+                fallback_scale=float(
+                    self.get_parameter('fallback_depth_scale').value
+                ),
             )
-            if estimates_out is not None:
-                estimates_out[id(track)] = estimate
+            estimate = depth_reading.estimate
             bearing_only = estimate is None
-            if bearing_only and not bearing_fallback:
+            if preview_ranges is not None:
+                preview_ranges[track.track_id] = None if estimate is None else estimate.distance_m
+            if bearing_only and not bool(
+                self.get_parameter('enable_bearing_only_fallback').value
+            ):
                 continue
             if bearing_only:
-                # A missing ROI depth while RGB still detects the person is
-                # represented at the sensor's far limit. The large covariance
-                # tells downstream users that only its bearing and a minimum
-                # range are trustworthy.
-                distance_m = maximum_depth_m
-                depth_dispersion_m = bearing_uncertainty_m
+                # Only real far returns establish a lower bound. For an
+                # unknown range the XYZ point defines a ray, not a distance;
+                # unbounded covariance distinguishes it from a finite bound.
+                distance_m = float(
+                    self.get_parameter('maximum_depth_m').value
+                )
+                depth_dispersion_m = float(
+                    self.get_parameter('bearing_only_uncertainty_m').value
+                ) if depth_reading.beyond_range else math.inf
             else:
                 distance_m = estimate.distance_m
                 depth_dispersion_m = estimate.dispersion_m
@@ -528,7 +557,9 @@ class PersonLocalizerNode(Node):
                 intrinsics,
                 box,
                 distance_m,
-                thickness_m=person_thickness_m,
+                thickness_m=float(
+                    self.get_parameter('person_thickness_m').value
+                ),
             )
             output.detections.append(
                 self._make_detection_3d(
@@ -546,7 +577,7 @@ class PersonLocalizerNode(Node):
     @staticmethod
     def _make_detection_3d(
         track: PersonBox,
-        source_message: Image,
+        source_message: AlignedImages,
         point,
         size,
         depth_dispersion: float,
@@ -579,54 +610,23 @@ class PersonLocalizerNode(Node):
     def _draw_debug_image(
         self,
         bgr_image: np.ndarray,
-        depth_image: np.ndarray,
-        depth_encoding: str,
         tracks,
-        *,
-        estimates: Optional[Dict[int, object]] = None,
+        ranges,
     ) -> np.ndarray:
         output = bgr_image.copy()
         image_height, image_width = output.shape[:2]
-        depth_height, depth_width = depth_image.shape[:2]
-        roi_scale = float(self.get_parameter('depth_roi_scale').value)
-        minimum_depth_m = float(self.get_parameter('minimum_depth_m').value)
-        maximum_depth_m = float(self.get_parameter('maximum_depth_m').value)
-        minimum_samples = int(
-            self.get_parameter('minimum_depth_samples').value
-        )
-        fallback_scale = float(
-            self.get_parameter('fallback_depth_scale').value
-        )
         for track in tracks:
             box = track.bbox
             left = int(max(0, min(image_width - 1, round(box.left))))
             top = int(max(0, min(image_height - 1, round(box.top))))
             right = int(max(0, min(image_width - 1, round(box.right))))
             bottom = int(max(0, min(image_height - 1, round(box.bottom))))
-            if estimates is not None and id(track) in estimates:
-                estimate = estimates[id(track)]
-            else:
-                scaled_box = BoundingBox(
-                    box.left * depth_width / float(image_width),
-                    box.top * depth_height / float(image_height),
-                    box.right * depth_width / float(image_width),
-                    box.bottom * depth_height / float(image_height),
-                )
-                estimate = estimate_roi_depth(
-                    depth_image,
-                    depth_encoding,
-                    scaled_box,
-                    roi_scale=roi_scale,
-                    minimum_depth_m=minimum_depth_m,
-                    maximum_depth_m=maximum_depth_m,
-                    minimum_samples=minimum_samples,
-                    fallback_scale=fallback_scale,
-                )
             label = f'person #{track.track_id} {track.score:.2f}'
-            if estimate is not None:
-                label += f' {estimate.distance_m:.2f}m'
+            distance_m = ranges.get(track.track_id)
+            if distance_m is not None:
+                label += f' {distance_m:.2f}m'
             else:
-                label += f' >{maximum_depth_m:.1f}m RGB-bearing'
+                label += ' RGB-bearing'
             cv2.rectangle(output, (left, top), (right, bottom), (0, 220, 0), 2)
             cv2.putText(
                 output,
@@ -636,7 +636,7 @@ class PersonLocalizerNode(Node):
                 0.5,
                 (0, 220, 0),
                 2,
-                cv2.LINE_8,
+                cv2.LINE_AA,
             )
         return output
 

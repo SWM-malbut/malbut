@@ -173,23 +173,20 @@ class _KalmanTrack:
 
     def squared_mahalanobis(
         self,
-        measurement: ObstacleCluster,
+        positions: np.ndarray,
         measurement_variance: float,
-    ) -> float:
-        """Return statistically normalized innovation distance in 2-D."""
-        observation = np.array(
-            [measurement.position.x, measurement.position.y], dtype=float
-        )
-        innovation = observation - self.state[:2]
+    ) -> np.ndarray:
+        """Score every innovation with one factorization of this track's covariance."""
+        innovation = positions - self.state[:2]
         innovation_covariance = (
             self.covariance[:2, :2]
             + np.eye(2, dtype=float) * measurement_variance
         )
         try:
-            solved = np.linalg.solve(innovation_covariance, innovation)
+            solved = np.linalg.solve(innovation_covariance, innovation.T).T
         except np.linalg.LinAlgError:
-            return math.inf
-        return float(innovation.T @ solved)
+            return np.full(len(positions), math.inf)
+        return np.sum(innovation * solved, axis=1)
 
     def correct(
         self,
@@ -325,6 +322,16 @@ class ObstacleTargetTracker:
         """Return whether this sensor update measured the selected target."""
         return self._last_target_observed
 
+    @property
+    def target_prediction_valid_until(self) -> float | None:
+        """Bound a live, confirmed track from its last actual measurement."""
+        track = self._selected_track()
+        if not self._selected_label or track is None or not track.confirmed:
+            return None
+        # Predicting through misses advances stamp_seconds, not this deadline.
+        # An expired track's display/search snapshot does not keep it valid.
+        return track.last_measurement_seconds + self._maximum_coast_time_s
+
     def reset(self) -> None:
         """Clear every obstacle track and semantic selection."""
         self._tracks.clear()
@@ -344,12 +351,14 @@ class ObstacleTargetTracker:
         self,
         measurements: Sequence[ObstacleCluster],
         stamp_seconds: float,
+        *,
+        split_assignment: bool = False,
     ) -> LabeledObstacle | None:
         """Globally associate sensor measurements and update all tracks."""
         tracks = [self._tracks[key] for key in sorted(self._tracks)]
         for track in tracks:
             track.predict(stamp_seconds, self._process_variance)
-        associations = self._associate(tracks, measurements)
+        associations = self._associate(tracks, measurements, split_assignment=split_assignment)
         matched_tracks = set()
         matched_measurements = set()
         self._observed_track_ids.clear()
@@ -482,23 +491,30 @@ class ObstacleTargetTracker:
     def _associate(
         self,
         tracks: list[_KalmanTrack],
-        measurements: list[ObstacleCluster],
+        measurements: Sequence[ObstacleCluster],
+        *,
+        split_assignment: bool = False,
     ) -> list[tuple[int, int]]:
         if not tracks or not measurements:
             return []
+        positions = np.array([(m.position.x, m.position.y) for m in measurements], dtype=float)
         costs = []
         for track in tracks:
+            statistical_costs = track.squared_mahalanobis(positions, self._measurement_variance)
             row = []
-            for measurement in measurements:
-                statistical_cost = track.squared_mahalanobis(
-                    measurement, self._measurement_variance
-                )
+            for measurement, statistical_cost in zip(measurements, statistical_costs):
+                if split_assignment and statistical_cost > self._mahalanobis_gate:
+                    # The non-negative shape penalty cannot bring this pair into the gate.
+                    row.append(math.inf)
+                    continue
                 shape_ratio = max(
                     track.point_count, measurement.point_count
                 ) / max(1, min(track.point_count, measurement.point_count))
                 shape_penalty = min(2.0, 0.25 * abs(math.log(shape_ratio)))
                 row.append(statistical_cost + shape_penalty)
             costs.append(row)
+        if split_assignment:
+            return _split_gated_assignment(costs, self._mahalanobis_gate)
         return _gated_global_assignment(costs, self._mahalanobis_gate)
 
     def _create_track(
@@ -551,6 +567,50 @@ def _predict_snapshot(
         snapshot.position.x + snapshot.velocity.x * elapsed,
         snapshot.position.y + snapshot.velocity.y * elapsed,
     )
+
+
+def _split_gated_assignment(
+    costs: list[list[float]], gate: float
+) -> list[tuple[int, int]]:
+    """Solve each connected component of valid track/measurement pairs."""
+    rows, columns = len(costs), len(costs[0]) if costs else 0
+    parent = list(range(rows + columns))
+    linked = set()
+
+    def root(index):
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    for row, values in enumerate(costs):
+        for column, cost in enumerate(values):
+            if cost <= gate:
+                right = rows + column
+                parent[root(right)] = root(row)
+                linked.update((row, right))
+
+    groups = {}
+    for index in sorted(linked):
+        left, right = groups.setdefault(root(index), ([], []))
+        if index < rows:
+            left.append(index)
+        else:
+            right.append(index - rows)
+    if len(groups) == 1:
+        left, right = next(iter(groups.values()))
+        if len(left) == rows and len(right) == columns:
+            return _gated_global_assignment(costs, gate)
+
+    assignments = []
+    for left, right in groups.values():
+        if len(left) == len(right) == 1:
+            assignments.append((left[0], right[0]))
+            continue
+        local = [[costs[row][column] for column in right] for row in left]
+        assignments.extend((left[row], right[column])
+                           for row, column in _gated_global_assignment(local, gate))
+    return sorted(assignments)
 
 
 def _gated_global_assignment(

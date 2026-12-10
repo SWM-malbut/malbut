@@ -9,6 +9,7 @@ from unittest.mock import Mock
 import pytest
 import yaml
 
+from malbut_bringup import map_selection
 from malbut_bringup.web_runtime import failure_summary, RuntimeSupervisor, SavedMapCatalog
 
 
@@ -36,6 +37,21 @@ def test_catalog_lists_valid_images_without_modifying_maps(tmp_path):
     assert len(catalog.list_maps()) == 1
     (catalog.directory / 'home.pgm').write_bytes(b'not an image')
     assert catalog.list_maps() == []
+
+
+def test_blank_is_an_explicit_selection_and_never_a_saved_map(tmp_path, monkeypatch):
+    path = Path(__file__).resolve().parents[1] / 'config' / 'blank_map.yaml'
+    monkeypatch.setattr(map_selection, 'blank_map_path', lambda: path)
+    catalog = SavedMapCatalog(tmp_path / 'maps')
+    assert map_selection.resolve_map_selection(catalog, map_selection.BLANK_MAP_ID) == path
+    assert catalog.list_maps() == []
+    with pytest.raises(ValueError):
+        catalog.delete(map_selection.BLANK_MAP_ID)
+    config = yaml.safe_load(path.read_text(encoding='utf-8'))
+    import cv2
+    gray = cv2.imread(str(path.parent / config['image']), cv2.IMREAD_GRAYSCALE)
+    assert gray.shape == (400, 400)
+    assert (1.0 - gray.min() / 255.0) < config['free_thresh']
 
 
 def test_catalog_rejects_path_traversal_symlinks_and_unsafe_yaml(tmp_path):
@@ -112,10 +128,10 @@ def test_navigation_launch_uses_only_fixed_argv_and_explicit_selected_map(runtim
     # One Bringup; the requested mode only selects the first localization.
     assert args[0] == [
         'ros2', 'run', 'malbut_system_manager', 'managed_bringup', args[0][4],
-        'web_panel:=false', 'publish_debug_image:=false', 'on_demand_modules:=true',
+        'web_panel:=false', 'publish_debug_image:=true', 'on_demand_modules:=true',
         'start_hardware:=false',
         f'map_directory:={supervisor.catalog.directory}',
-        f'map:={supervisor.catalog.resolve("home.yaml")}']
+        f'map:={supervisor.catalog.resolve("home.yaml")}', 'restore_pose:=false']
     assert kwargs['start_new_session'] is True
     assert args[0][4].endswith('/malbut_bringup/launch/bringup.launch.py')
     assert not kwargs.get('shell', False)

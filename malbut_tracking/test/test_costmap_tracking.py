@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 import math
+import random
 
 import pytest
 
@@ -9,6 +10,8 @@ from malbut_tracking.costmap_tracking import (
     CostmapGrid,
     ObstacleCluster,
     ObstacleTargetTracker,
+    _gated_global_assignment,
+    _split_gated_assignment,
 )
 from malbut_tracking.geometry import Point2D
 
@@ -31,6 +34,24 @@ def _grid(lethal_cells, other_costs=None, stamp=1.0):
         origin_yaw=0.0,
         costs=tuple(costs),
     )
+
+
+def test_split_assignment_keeps_competing_pairs_and_isolates_blocked_observations():
+    costs = [[1.0, 2.0, 99.0, 99.0, 99.0],
+             [1.1, 8.0, 99.0, 99.0, 99.0],
+             [99.0, 99.0, 0.5, 99.0, 99.0],
+             [99.0, 99.0, 99.0, 99.0, 99.0]]
+    # The first two tracks compete for the first cluster: independent nearest
+    # neighbor would assign it twice. Splitting still solves them together.
+    assert _split_gated_assignment(costs, 5.0) == [(0, 1), (1, 0), (2, 2)]
+
+
+def test_split_assignment_agrees_with_full_solver_on_sparse_rectangular_costs():
+    rng = random.Random(222)
+    for rows, columns in ((1, 8), (8, 1), (4, 7), (7, 4), (12, 12)):
+        for _ in range(40):
+            costs = [[rng.random() * 20.0 for _ in range(columns)] for _ in range(rows)]
+            assert _split_gated_assignment(costs, 3.0) == _gated_global_assignment(costs, 3.0)
 
 
 def _tracker(**overrides):
@@ -214,6 +235,22 @@ def test_camera_negative_evidence_rejects_unconfirmed_track():
         tracker.tracks[0].track_id,
         'detector-2',
     ) is None
+
+
+def test_prediction_validity_uses_measurement_time_and_excludes_expired_snapshot():
+    tracker = _tracker(confirmation_hits=1, maximum_missed_updates=2)
+    _step(tracker, {(5, 5)}, 1.0)
+    target = tracker.bind('person', Point2D(0.55, 0.55), 'detector-1')
+    assert target is not None
+    assert tracker.target_prediction_valid_until == 4.0
+    _step(tracker, set(), 1.1)
+    _step(tracker, set(), 1.2)
+    assert tracker.target.track.stamp_seconds == 1.2
+    assert tracker.target_prediction_valid_until == 4.0
+    _step(tracker, set(), 1.3)
+    assert tracker.target is None
+    assert tracker.predict_target(1.3, 0.6) is not None
+    assert tracker.target_prediction_valid_until is None
 
 
 def test_rotated_costmap_coordinates_preserve_world_position():

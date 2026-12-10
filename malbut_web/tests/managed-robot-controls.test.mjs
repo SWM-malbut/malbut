@@ -11,7 +11,11 @@ const transpile = (source) => ts.transpileModule(source, {
 }).outputText.replace(/from "(react(?:\/jsx-runtime)?)"/g, (_, name) => `from "${import.meta.resolve(name)}"`);
 const voiceSource = await readFile(new URL("../app/components/voice-agent-panel.tsx", import.meta.url), "utf8");
 const voiceModule = `data:text/javascript;base64,${Buffer.from(transpile(voiceSource)).toString("base64")}`;
-const js = transpile(source).replace('from "./voice-agent-panel"', `from "${voiceModule}"`);
+const contractSource = await readFile(new URL("../app/robot-contract.ts", import.meta.url), "utf8");
+const contractModule = `data:text/javascript;base64,${Buffer.from(transpile(contractSource)).toString("base64")}`;
+const js = transpile(source)
+  .replace('from "./voice-agent-panel"', `from "${voiceModule}"`)
+  .replace('from "../robot-contract"', `from "${contractModule}"`);
 const { ManagedRobotControls } = await import(`data:text/javascript;base64,${Buffer.from(js).toString("base64")}`);
 
 function render(runtime = {}, servers = {}) {
@@ -56,4 +60,10 @@ test("AutoSLAM may start with AMCL but still requires its own server", () => {
 test("Bringup start is distinct from requesting SLAM", () => {
   assert.match(button(render(), "Bringup 시작"), /disabled/);
   assert.doesNotMatch(button(render({ state: "STOPPED" }), "Bringup 시작"), /disabled/);
+});
+
+test("the built-in blank map is visibly distinct from saved maps", () => {
+  const html = render({ localization: { mode: "LOCALIZATION", map: "blank_map.yaml", local_only: true } });
+  assert.match(html, /<option value="@blank">빈 지도 \(저장 지도 없이 사용\) \(사용 중\)<\/option>/);
+  assert.doesNotMatch(html, /blank_map\.yaml/);
 });

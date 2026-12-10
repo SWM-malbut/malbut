@@ -3,6 +3,7 @@
 import gc
 import math
 import time
+from types import SimpleNamespace
 
 import cv2
 from malbut_interfaces.msg import SensorProcessingTrace
@@ -11,6 +12,7 @@ from rclpy.executors import ExternalShutdownException
 from rclpy.lifecycle import LifecycleNode, TransitionCallbackReturn
 from sensor_msgs.msg import Image
 from std_srvs.srv import SetBool
+from yolo_msgs.msg import DetectionArray
 from yolo_ros.yolo_node import YoloNode
 
 
@@ -21,21 +23,14 @@ class TimedYoloNode(YoloNode):
         """Create optional diagnostics without changing the image contract."""
         super().__init__()
         self.declare_parameter('start_enabled', True)
-        timeout = self.declare_parameter('idle_model_timeout_s', 60.0).value
-        if not math.isfinite(timeout) or timeout < 0:
-            raise ValueError('idle_model_timeout_s must be finite and nonnegative')
-        self._idle_timeout = float(timeout)
-        self._idle_since = None
         self._activated = False
         self._processing_enabled = False
         self._sub = None
         self._enable_srv = None
         self._set_classes_srv = None
         self._classes = None
-        self._idle_timer = self.create_timer(1.0, self._expire_model)
-        self._idle_timer.cancel()
         self.create_service(SetBool, '~/set_processing', self._set_processing)
-        self.declare_parameter('opencv_num_threads', 2)
+        self.declare_parameter('opencv_num_threads', 4)
         max_fps = float(self.declare_parameter('max_fps', 0.0).value)
         if not math.isfinite(max_fps) or max_fps < 0.0:
             raise ValueError('max_fps must be finite and nonnegative')
@@ -50,21 +45,64 @@ class TimedYoloNode(YoloNode):
             SensorProcessingTrace,
             str(self.get_parameter('processing_trace_topic').value), 100,
         )
+        tracking_topic = self.declare_parameter('tracking_detections_topic', '').value
+        self._tracking_threshold = self.declare_parameter(
+            'tracking_detection_threshold', 0.15,
+        ).value
+        if not 0.0 < self._tracking_threshold <= 1.0:
+            raise ValueError('tracking_detection_threshold must be in (0, 1]')
+        self._tracking_publisher = (
+            self.create_publisher(DetectionArray, tracking_topic, 10) if tracking_topic else None
+        )
+
+    def _publish_for_tracking(self, message, public_publisher, public_threshold):
+        """Split a single detector result without exposing weak boxes publicly."""
+        person = DetectionArray(header=message.header)
+        person.detections = [
+            detection for detection in message.detections
+            if detection.class_id == 0 or detection.class_name == 'person'
+        ]
+        message.detections = [
+            detection for detection in message.detections if detection.score >= public_threshold
+        ]
+        public_publisher.publish(message)
+        self._tracking_publisher.publish(person)
 
     def on_activate(self, state):
-        """Activate ROS endpoints; defer weights until processing is requested."""
+        """Complete one inference before admitting any live RGB frames."""
         self._enable_srv = self.create_service(SetBool, 'enable', self.enable_cb)
         if self.model_type in ('World', 'YOLOE'):
             self._ensure_class_service()
         LifecycleNode.on_activate(self, state)
-        self._activated = True
         try:
+            started = time.monotonic()
+            self._load_model()
+            self._warm_model()
             self._change_processing(bool(self.get_parameter('start_enabled').value))
         except Exception as error:
             self.get_logger().error(f'Detector activation failed: {error}')
             self.on_deactivate(state)
             return TransitionCallbackReturn.ERROR
+        self._activated = True
+        self.get_logger().info(
+            f'Detector warmed up on {self.device} in {time.monotonic() - started:.2f}s')
         return TransitionCallbackReturn.SUCCESS
+
+    def _warm_model(self):
+        # Use the real prediction path and configured input size. No camera
+        # dependency, synthetic output, trace, or background worker is needed.
+        step = self.imgsz_width * 3
+        frame = Image(
+            height=self.imgsz_height, width=self.imgsz_width, encoding='bgr8',
+            step=step, data=bytes(self.imgsz_height * step))
+        publisher, enabled = self._pub, self.enable
+        try:
+            self._pub = SimpleNamespace(publish=lambda _: None)
+            self.enable = True
+            super().image_cb(frame)
+        finally:
+            self.enable = enabled
+            self._pub = publisher
 
     def _load_model(self):
         if hasattr(self, 'yolo'):
@@ -99,13 +137,6 @@ class TimedYoloNode(YoloNode):
 
                 torch.cuda.empty_cache()
 
-    def _expire_model(self):
-        if (self._idle_since is not None
-                and not (self._processing_enabled and self.enable)
-                and time.monotonic() - self._idle_since >= self._idle_timeout):
-            self._release_model()
-            self._idle_timer.cancel()
-
     def enable_cb(self, request, response):
         """Preserve upstream enable service without overriding Manager demand."""
         previous = self.enable
@@ -120,42 +151,28 @@ class TimedYoloNode(YoloNode):
         return response
 
     def set_classes_cb(self, request, response):
-        """Retain explicit class selection across an idle model release."""
+        """Apply an explicit class selection to the resident model."""
         try:
-            self._load_model()
             self.yolo.set_classes(request.classes)
             self._classes = list(request.classes)
         except Exception as error:
             self.get_logger().error(f'Error setting classes: {error}')
-        finally:
-            if not (self._processing_enabled and self.enable):
-                self._idle_since = time.monotonic()
-                self._idle_timer.reset()
         return response
 
     def on_deactivate(self, state):
         """Release weights and endpoints without assuming they were ever loaded."""
+        self._activated = False
         self._change_processing(False)
-        self._idle_timer.cancel()
         self._release_model()
         for name in ('_enable_srv', '_set_classes_srv'):
             service = getattr(self, name)
             if service is not None:
                 self.destroy_service(service)
                 setattr(self, name, None)
-        self._activated = False
         return LifecycleNode.on_deactivate(self, state)
 
     def _change_processing(self, enabled):
         wanted = enabled and self.enable
-        if wanted:
-            self._load_model()
-            self._idle_timer.cancel()
-            self._idle_since = None
-        elif self._idle_since is None:
-            self._idle_since = time.monotonic()
-            if hasattr(self, 'yolo'):
-                self._idle_timer.reset()
         if wanted and self._sub is None:
             self._sub = self.create_subscription(
                 Image, 'image_raw', self.image_cb, self.image_qos_profile)
@@ -171,7 +188,8 @@ class TimedYoloNode(YoloNode):
         try:
             self._change_processing(request.data)
         except Exception as error:
-            response.success, response.message = False, f'detector load failed: {error}'
+            response.success = False
+            response.message = f'detector subscription change failed: {error}'
             return response
         response.success = True
         return response
@@ -187,7 +205,22 @@ class TimedYoloNode(YoloNode):
                 and received_ns - last_infer_ns < min_interval_ns):
             return
         self._last_infer_ns = received_ns
-        super().image_cb(message)
+        if self._tracking_publisher is not None:
+            # The upstream inference/parser publishes through _pub. The
+            # standalone single-threaded executor owns this callback exclusively.
+            public_publisher = self._pub
+            public_threshold = self.threshold
+            self.threshold = min(public_threshold, self._tracking_threshold)
+            self._pub = SimpleNamespace(publish=lambda result: self._publish_for_tracking(
+                result, public_publisher, public_threshold,
+            ))
+            try:
+                super().image_cb(message)
+            finally:
+                self._pub = public_publisher
+                self.threshold = public_threshold
+        else:
+            super().image_cb(message)
         self._timing_sequence += 1
         trace = SensorProcessingTrace()
         trace.source_stamp = message.header.stamp

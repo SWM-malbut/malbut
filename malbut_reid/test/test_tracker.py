@@ -3,6 +3,7 @@
 import numpy as np
 
 from malbut_reid.models import BoundingBox, ImageDetection
+from malbut_reid.tracker import bytetrack_tracker
 from malbut_reid.tracker.bytetrack_tracker import ByteTrackTracker
 
 
@@ -42,6 +43,16 @@ def test_tentative_track_requires_multiple_hits():
     assert len(confirmed) == 1
     assert confirmed[0].track_id == 1
     assert confirmed[0].hits == 2
+
+
+def test_low_confidence_cannot_confirm_an_unestablished_track():
+    """Weak evidence may only continue a confirmed, currently observed track."""
+    tracker = ByteTrackTracker(min_confirmed_hits=2)
+    assert tracker.update([_detection(10.0, 0.9)]) == []
+    assert tracker.update([_detection(11.0, 0.3)]) == []
+    confirmed = tracker.update([_detection(11.0, 0.9)])
+    assert len(confirmed) == 1
+    assert tracker.update([_detection(12.0, 0.3)])[0].track_id == confirmed[0].track_id
 
 
 def test_expired_track_is_not_reused():
@@ -145,9 +156,7 @@ def test_tracker_requests_appearance_only_when_geometry_is_insufficient():
 
 def test_retired_gallery_cap_bounds_crowd_memory():
     tracker = ByteTrackTracker(
-        max_missed_frames=0,
-        min_confirmed_hits=1,
-        reid_max_retired_tracks=2,
+        max_missed_frames=0, min_confirmed_hits=1, reid_max_retired_tracks=2,
     )
     for idx in range(5):
         feat = np.zeros(5, dtype=np.float32)
@@ -155,3 +164,65 @@ def test_retired_gallery_cap_bounds_crowd_memory():
         tracker.update([_detection(10.0 + idx * 80.0, 0.9)], [feat])
         tracker.update([])
     assert len(tracker._retired) == 2
+
+
+def test_batched_matching_preserves_ties_across_batches(monkeypatch):
+    """Preserve greedy tie-breaking even when tied rows span two batches."""
+    detection = _detection(10.0, 0.9)
+    tracks = [
+        bytetrack_tracker._Track(i, detection.bbox, detection.score)
+        for i in range(70)
+    ]
+    detections = [detection] * 8
+    args = (tracks, list(range(70)), detections, list(range(8)), [None] * 8,
+            1.0, 0.3, 0.65)
+
+    actual = bytetrack_tracker._greedy_matches(*args)
+    with monkeypatch.context() as scalar:
+        scalar.setattr(bytetrack_tracker, '_BATCH_IOU_MIN_PAIRS', 10_000)
+        expected = bytetrack_tracker._greedy_matches(*args)
+
+    assert actual == expected
+    assert actual[0] == [(69 - i, 7 - i) for i in range(8)]
+
+
+def test_batched_tracker_matches_scalar_with_crowd_and_missed_detections(monkeypatch):
+    """Keep IDs and confidence handling while new and missed tracks accumulate."""
+    frames = []
+    for frame in range(40):
+        occluded = (frame // 4) % 10
+        stable = [
+            _detection(50.0 * i + frame * 1.25, 0.3 if i % 3 and frame % 4 == 0 else 0.9)
+            for i in range(10) if i != occluded
+        ]
+        new = [
+            _detection(600.0 + 48.0 * (10 * (frame % 16) + i), 0.9)
+            for i in range(10)
+        ]
+        frames.append(stable + new if frame % 2 else new + stable)
+
+    actual_tracker = ByteTrackTracker()
+    scalar_tracker = ByteTrackTracker()
+    actual = [actual_tracker.update(frame) for frame in frames]
+    with monkeypatch.context() as scalar:
+        scalar.setattr(bytetrack_tracker, '_BATCH_IOU_MIN_PAIRS', 100_000)
+        expected = [scalar_tracker.update(frame) for frame in frames]
+
+    assert actual == expected
+    assert len(actual_tracker._tracks) > bytetrack_tracker._BATCH_IOU_TRACKS
+
+
+def test_crowd_matching_keeps_appearance_association_when_present():
+    """A feature match with no box overlap must still work in a crowd."""
+    tracker = ByteTrackTracker(min_confirmed_hits=1)
+    appearance = np.array([1.0, 0.0], dtype=np.float32)
+    features = [appearance] + [None] * 7
+    first_frame = [_detection(50.0 * i, 0.9) for i in range(8)]
+    first_id = tracker.update(first_frame, features)[0].track_id
+    second_frame = [_detection(500.0, 0.9)] + first_frame[1:]
+
+    tracked = tracker.update(second_frame, features)
+
+    assert [(item.track_id, item.detection) for item in tracked] == [
+        (first_id + i, detection) for i, detection in enumerate(second_frame)
+    ]

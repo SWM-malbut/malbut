@@ -68,7 +68,8 @@ PulseAudio 공유 설정을 적용하며, 단독 실행에서는 같은 입력 �
 | 저장 지도 | 위치 추정 | 가능한 이동 미션 |
 | --- | --- | --- |
 | 선택 이력 없음 | 기본 미확인 지도 + AMCL | 센서 기반 주행, 자동 지도 만들기, 수동 조작 |
-| 선택됨 (`map:=...`, 이전 선택 복원 또는 실행 중 선택) | 저장 지도 + AMCL, 선택할 때 위치 보정 | 사람 추적, 순찰, 목적지 이동, 위치 보정, 수동 조작 |
+| 저장 지도 | 저장 지도 + AMCL. 실행 중 선택은 지도만 로드하고 위치는 별도로 지정 | 사람 추적, 순찰, 목적지 이동, 위치 보정, 수동 조작 |
+| 빈 지도 (명시적 선택) | 전 셀이 자유 영역인 내장 지도 + AMCL 초기 자세 | 사람 추적, 수동 조작, 센서 기반 주행, AutoSLAM |
 
 마지막으로 성공한 저장 지도 로드는 `~/.ros/malbut/last_selected_map.txt`에 경로 하나로
 기억한다. 다음 Bringup은 `map` 인자를 우선하고, 없으면 마지막 선택 지도를 불러온다.
@@ -77,6 +78,12 @@ PulseAudio 공유 설정을 적용하며, 단독 실행에서는 같은 입력 �
 빈 문자열로 지정해 저장·복원을 끌 수 있다.
 
 Bringup 공통 실행기는 기본/선택 지도를 초기화한 뒤 Nav2 주행·계획 그룹을 유휴로 둔다.
+시작 시 각 Nav2 노드의 첫 `get_state` 응답이 `startup_state_response_timeout_s`(기본 1초) 안에
+오지 않으면 한 번 재조회한다. 두 번째 조회와 상태 변경에는 기존 제한 시간을 사용한다.
+시작 시 `configure` 또는 미션에 따른 일반 주행·계획 그룹의 `RESUME`/`PAUSE` 응답이
+늦어지면 기존 응답 제한 안에서 Nav2가 목표 상태에 도달했는지 조회한다.
+명령은 재전송하지 않는다.
+그룹 전환은 관리자 상태와 그룹 내 모든 노드 상태가 일치해야 완료로 처리한다.
 준비 표시는 쉬고 있는 costmap 출력의 발행자를 요구하지 않는다.
 추적용 영상·LiDAR 전처리와 순찰 영상·costmap 입력도 해당 미션이 없으면 구독을 해제한다.
 map_server·AMCL은 계속 켜 두며, 주행 요청 때 global costmap은 `map` TF를 확인한 뒤
@@ -443,18 +450,21 @@ ros2 launch malbut_bringup bringup.launch.py \
 설정을 지정한다.
 시뮬레이션 튜닝을 실기기 Nav2에 덮어쓰지 않는다.
 
-저장 지도로 바꿀 때마다 관리자가 [위치 보정](#위치-보정)을 요청한다. 이 지도의 마지막
-AMCL 위치나 AutoSLAM이 저장한 `<지도이름>.pose.yaml`을 먼저 확인하고, 맞지 않거나
-기록이 없으면 지도 전체에서 찾는다. 그래도 찾지 못했거나 결과가 실제와 다르면 공식
-RViz의 **2D Pose Estimate**로 실제 위치를 지정한다.
+저장 지도를 선택할 때 차체는 움직이지 않는다. 새 지도에서 주행하려면 웹에서
+[위치 보정](#위치-보정)을 요청하거나 RViz의 **2D Pose Estimate**로 위치를 지정한다.
+동일한 지도를 다시 선택하면 현재 위치 추정을 유지한다.
 
 ```bash
 ros2 launch navigation rviz_navigation.launch.py
 ```
 
-웹 연결 브리지는 전환마다 스캔이 지도와 맞는 비율을 본다. 75% 미만이거나 위치를 못 찾았으면
-지도 전체에서 한 번 더 찾고(제자리 회전), 그래도 낮으면 웹 지도 카드에 "지도와 주변이 잘
-맞지 않아요"를 띄운다. 자동 재시도는 전환마다 한 번이며, 다른 미션이 이미 돌고 있으면 경고만 한다.
+**빈 지도**는 저장 지도 없이 쓸 때 직접 선택한다. 시작 시 쓰는 미탐색 기본 지도와
+별도이며, 스캔으로 관측한 장애물은 기존 Nav2 costmap과 충돌 감시 경로에 남는다.
+위치 보정과 순찰은 이 선택에서 기존 미션을 선점하기 전에 거절된다.
+시스템 관리자는 이 요청을 선점하기 전에 런타임의 읽기 전용
+`/malbut/runtime/check_saved_map` 서비스로 현재 허용 여부를 확인한다.
+응답을 확인하지 못하면 기존 미션을 중단하지 않고 새 요청만 실패시킨다.
+준비 서비스에서도 빈 지도 제한을 확인한다.
 
 ## 위치 추정 전환
 
@@ -463,11 +473,11 @@ Bringup의 `runtime_control`이 지도 제공자를 하나만 유지한다.
 
 | 이름 | 타입 | 동작 |
 | --- | --- | --- |
-| `/malbut/localization/load_map` | `nav2_msgs/srv/LoadMap` | 지도 변경 시 AMCL 정리 → 지도 로드 → 선택적 위치 보정 |
+| `/malbut/localization/load_map` | `nav2_msgs/srv/LoadMap` | AMCL 정리 후 선택 지도 로드. 위치 보정 Action을 보내지 않음 |
 | `/malbut/localization/start_mapping` | `std_srvs/srv/Trigger` | 기존 지도·AMCL cleanup, SLAM 제공자 인계 |
 | `/malbut/localization/mapping_ready` | `std_srvs/srv/Trigger` | SLAM 지도·TF 준비 후 주행·계획 활성화 |
 | `/malbut/localization/stop_mapping` | `std_srvs/srv/Trigger` | SLAM 종료 후 이전 지도·AMCL 복원 |
-| `/malbut/localization/state` | `std_msgs/String`(JSON) | 실제 `source`·`ready`·지도·결과, 기존 웹 필드 호환 |
+| `/malbut/localization/state` | `std_msgs/String`(JSON) | 실제 제공자·준비 상태·지도·결과와 내장 빈 지도 선택 여부(`local_only`) |
 | `/malbut/runtime/state` | `std_msgs/String`(JSON) | 준비 완료·활성 그룹·오류 |
 
 - 지도 변경은 다른 주행 기능이 끝난 후 요청한다.
@@ -478,16 +488,18 @@ Bringup의 `runtime_control`이 지도 제공자를 하나만 유지한다.
 - 지도 교체 실패는 READY로 바꾸지 않는다.
 - 기존 수동 복구에는 lifecycle 제어를 양보하고, 종료 후 실제 그룹 상태를 한 번 읽는다.
 - SLAM은 AutoSLAM Action이 소유한다. 종료를 확인한 뒤 기존 지도 제공자를 복원한다.
-- AutoSLAM·위치 보정의 지도·스캔·TF 연결은 유지하며, 계산만 Action 실행 중에 한다.
-  순찰·추적용 LiDAR 전처리의 TF도 입력 유휴 전환에 함께 해제한다.
-  위치 보정의 AMCL pose 수신·마지막 위치 저장은 계속 유지한다.
-- 유휴를 프로세스 종료나 장애 복구와 혼동하지 않는다. 이 기능은 자동 복구를 추가하지 않는다.
+- 웹 Bringup 또는 `on_demand_modules:=true`에서는 순찰·AutoSLAM 노드를 첫 미션 때
+  시작하고, 미션·지도 전환이 끝나고 유휴 시간이 지나면 종료한다. 추적은 Bringup에서
+  첫 YOLO 추론까지 준비하고, 미사용 시 입력만 끈다.
+- 위치 보정은 Action 중에만 스캔을 받고, AMCL pose 수신과 마지막 위치 저장은 유지한다.
+  추적용 LiDAR 전처리의 TF도 입력 유휴 전환에 함께 해제한다.
 
 ## 위치 보정
 
 위치 보정은 별도 패키지 [malbut_relocalization](../malbut_relocalization/README.md)의
-`/relocalize` Action(`malbut_interfaces/action/Relocalize`)이다. Bringup의 공통 실행기가 저장 지도를
-불러올 때 기존 위치 보정 Action을 `AUTO`로 요청한다. 결과는
+`/relocalize` Action(`malbut_interfaces/action/Relocalize`)이다. 웹에서 지도를 직접 선택할 때는
+위치 보정을 자동 요청하지 않는다. Bringup이 마지막 지도를 복원하고 `restore_pose`를 사용하면
+저장 위치 복원을 시도한다. 결과는
 `/malbut/localization/state`의 `message`와 웹의 **위치 추정** 줄에 나온다.
 
 1. 이 지도의 저장 위치(마지막 AMCL 위치, 없으면 AutoSLAM의 `.pose.yaml`)를

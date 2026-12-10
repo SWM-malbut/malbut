@@ -1,11 +1,13 @@
 """
 Bringup-owned map sources and fixed, mission-based Nav2 usage.
 
-No subscriber counting, process respawn, or mission arbitration lives here.
+No subscriber counting or mission arbitration lives here.
 The system manager reports active missions and waits for a generic preparation
 service; each lifecycle group keeps its existing Nav2 implementation.
 """
 
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 import json
 from functools import partial
 import math
@@ -23,6 +25,7 @@ from nav2_msgs.srv import LoadMap, ManageLifecycleNodes, SetInitialPose
 import rclpy
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
 from rclpy.action import ActionClient
+from rclpy.clock import Clock, ClockType
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile
@@ -33,11 +36,11 @@ from std_srvs.srv import SetBool, Trigger
 from rclpy.time import Time
 from tf2_ros import Buffer, TransformListener
 from .nav2_stack import MOTION_NODES, PLANNING_NODES
-from .map_selection import remember_map
+from .map_selection import blank_map_path, remember_map
 from .on_demand_modules import (
     DEFAULT_IDLE_TIMEOUT_S, DEFAULT_START_TIMEOUT_S, MODULE_ACTION,
-    MODULE_FOR_CAPABILITY, MODULE_PROCESSING_GROUP, OnDemandModuleManager,
-    PROCESSING_GROUP_MODULE,
+    MODULE_FOR_CAPABILITY, MODULE_PROCESSING_GROUP, PROCESSING_GROUP_MODULE,
+    OnDemandModuleManager,
 )
 
 
@@ -47,6 +50,11 @@ STOP_MAPPING_SERVICE = '/malbut/localization/stop_mapping'
 READY_MAPPING_SERVICE = '/malbut/localization/mapping_ready'
 STATE_TOPIC = '/malbut/localization/state'
 PREPARE_PREFIX = '/malbut/runtime/prepare/'
+CHECK_ADMISSION_SERVICE = '/malbut/runtime/check_saved_map'
+SAVED_MAP_CAPABILITIES = frozenset(('patrol', 'relocalize'))
+SAVED_MAP_REQUIRED = '저장 지도를 선택해야 사용할 수 있습니다.'
+MAP_SWITCHING = '지도 전환이 끝난 뒤 다시 요청해 주세요.'
+MAPPING_GROUPS = frozenset(('motion', 'planning'))
 
 # Depend on the function, not its BASE arbitration lock. In particular,
 # fall_confirmation and speech do not require a running navigation stack.
@@ -75,13 +83,7 @@ PROCESSING_GROUPS = {
         '/lidar_foreground_preprocessor/set_processing', '/yolo/yolo_node/set_processing'),
     'patrol_inputs': ('/patrol_manager/set_processing',),
 }
-
-
-MODULE_ACTION_TYPES = {
-    'tracking': FollowPerson,
-    'patrol': Patrol,
-    'autoslam': AutoSlam,
-}
+MODULE_ACTION_TYPES = {'tracking': FollowPerson, 'patrol': Patrol, 'autoslam': AutoSlam}
 
 
 def required_groups(capabilities, mapping_ready=False):
@@ -90,27 +92,29 @@ def required_groups(capabilities, mapping_ready=False):
     # start/ready/stop also own an explicitly requested /autoslam Action.
     # Retain its dependencies through cleanup, even if manager demand ended.
     if mapping_ready:
-        needed.update(('motion', 'planning'))
+        needed.update(MAPPING_GROUPS)
     return needed
 
 
 def required_modules(capabilities, mapping=False, configured=frozenset()):
-    """Return configured on-demand modules needed for active capabilities or mapping."""
-    if not configured:
-        return set()
-    needed = {
-        MODULE_FOR_CAPABILITY[capability]
-        for capability in capabilities
-        if capability in MODULE_FOR_CAPABILITY
-        and MODULE_FOR_CAPABILITY[capability] in configured
-    }
-    if mapping and 'autoslam' in configured:
+    """Keep configured modules through their active mission or map handoff."""
+    needed = {MODULE_FOR_CAPABILITY[capability] for capability in capabilities
+              if capability in MODULE_FOR_CAPABILITY}
+    if mapping:
         needed.add('autoslam')
-    return needed
+    return needed & configured
 
 
 class ProcessingRejected(RuntimeError):
     """A processing server explicitly refused the requested state."""
+
+
+class MotionPreparationPending(RuntimeError):
+    """Yield a dependency wait to a newly queued motion request."""
+
+
+class ResponseTimeout(RuntimeError):
+    """A dispatched service request did not receive a reply before its deadline."""
 
 
 class RuntimeControl(Node):
@@ -126,27 +130,34 @@ class RuntimeControl(Node):
         self.timeout = float(self.declare_parameter('transition_timeout_s', 30.0).value)
         if not math.isfinite(self.timeout) or self.timeout <= 0:
             raise ValueError('transition_timeout_s must be positive and finite')
+        self.startup_state_response_timeout = float(self.declare_parameter(
+            'startup_state_response_timeout_s', 1.0).value)
+        if (not math.isfinite(self.startup_state_response_timeout)
+                or self.startup_state_response_timeout <= 0):
+            raise ValueError('startup_state_response_timeout_s must be positive and finite')
         self.default_map = self.declare_parameter('default_map', '').value
         self.map_path = self.declare_parameter('initial_map', self.default_map).value
+        self.blank_map = str(blank_map_path())
         self.map_selection_file = self.declare_parameter('map_selection_file', '').value
         relocalize = self.declare_parameter('relocalize_action', '').value
         self._relocalize = (ActionClient(self, Relocalize, relocalize,
                                          callback_group=self.group) if relocalize else None)
-        on_demand_specs = self.declare_parameter('on_demand_specs', '').value
-        on_demand_idle_s = float(self.declare_parameter(
-            'on_demand_idle_timeout_s', DEFAULT_IDLE_TIMEOUT_S).value)
-        on_demand_start_s = float(self.declare_parameter(
-            'on_demand_start_timeout_s', DEFAULT_START_TIMEOUT_S).value)
         self._on_demand = OnDemandModuleManager(
-            on_demand_specs,
-            idle_timeout_s=on_demand_idle_s,
-            start_timeout_s=on_demand_start_s,
+            self.declare_parameter('on_demand_specs', '').value,
+            idle_timeout_s=float(self.declare_parameter(
+                'on_demand_idle_timeout_s', DEFAULT_IDLE_TIMEOUT_S).value),
+            start_timeout_s=float(self.declare_parameter(
+                'on_demand_start_timeout_s', DEFAULT_START_TIMEOUT_S).value),
         )
         self._module_actions = {
             name: ActionClient(self, MODULE_ACTION_TYPES[name], MODULE_ACTION[name],
                                callback_group=self.group)
             for name in self._on_demand.configured_modules()
         }
+        self._module_workers = (ThreadPoolExecutor(max_workers=len(self._module_actions))
+                                if self._module_actions else None)
+        self._module_starts = {}
+        self._module_reaping = None
         self._lock = threading.Lock()
         self._data_lock = threading.Lock()
         self._report_lock = threading.Lock()
@@ -154,6 +165,8 @@ class RuntimeControl(Node):
         self._capabilities = set()
         self._have_state = False
         self._synced_demand = None
+        self._checking_demand = None
+        self._overlap_follow_inputs = False
         self._sync_retry_at = None
         self._verify_requested = False
         self._ready_groups = set()
@@ -171,6 +184,7 @@ class RuntimeControl(Node):
         self._uncertain = False
         self._pending_command = None
         self._pending_restore = None
+        self._map_rollback = None
         self._active = {name: False for name in GROUPS}
         self._processing_active = {
             service: False for services in PROCESSING_GROUPS.values() for service in services}
@@ -180,6 +194,7 @@ class RuntimeControl(Node):
         self._processing_pending = {}
         self._pose = None
         self._pose_sequence = 0
+        self._pose_not_before_ns = 0
         self._cached_map_odom = None
         self._cached_pose_sequence = -1
         qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
@@ -223,6 +238,8 @@ class RuntimeControl(Node):
                 partial(self._prepare, capability), callback_group=self.group)
         self.create_service(LoadMap, LOAD_MAP_SERVICE, self._load_map,
                             callback_group=self.control_group)
+        self.create_service(Trigger, CHECK_ADMISSION_SERVICE, self._check_saved_map,
+                            callback_group=self.group)
         self.create_service(Trigger, START_MAPPING_SERVICE, self._start_mapping,
                             callback_group=self.control_group)
         self.create_service(Trigger, READY_MAPPING_SERVICE, self._ready_mapping,
@@ -231,7 +248,8 @@ class RuntimeControl(Node):
                             callback_group=self.control_group)
         self._publish_map(False, 'starting map provider')
         self._report_usage('initializing dependencies')
-        self.create_timer(0.5, self._tick, callback_group=self.group)
+        self.create_timer(0.5, self._tick, callback_group=self.group,
+                          clock=Clock(clock_type=ClockType.STEADY_TIME))
 
     def _state(self, message):
         capabilities = {
@@ -254,6 +272,8 @@ class RuntimeControl(Node):
             if self._closing or not self._initialized:
                 return
             self._settle_command()
+            if self._restore_failed_selection():
+                return
             self._reconcile_demand()
 
     def _reconcile_demand(self):
@@ -261,6 +281,9 @@ class RuntimeControl(Node):
         self._sync_retry_at = None
         try:
             self._sync()
+        except MotionPreparationPending:
+            self._demand_changed.trigger()
+            return
         except Exception as error:
             if isinstance(error, ProcessingRejected) and not self._uncertain:
                 # Action completion and processing cleanup can overlap. State
@@ -274,6 +297,8 @@ class RuntimeControl(Node):
 
     def _receive_pose(self, message):
         with self._data_lock:
+            if Time.from_msg(message.header.stamp).nanoseconds < self._pose_not_before_ns:
+                return  # A queued AMCL sample may belong to the previous map.
             self._pose = message
             self._pose_sequence += 1
         self._refresh_map_odom()
@@ -297,11 +322,36 @@ class RuntimeControl(Node):
         with self._data_lock:
             return self._capabilities.copy()
 
-    def _call(self, client, request, label, *, read_only=False):
-        deadline = time.monotonic() + self.timeout
+    @property
+    def local_only(self):
+        """Only the selected built-in blank map opts in, never map pixels."""
+        return not self._mapping and self.map_path == self.blank_map
+
+    def _enabled_capabilities(self, capabilities):
+        return capabilities - SAVED_MAP_CAPABILITIES if self.local_only else capabilities
+
+    def _check_saved_map(self, _request, response):
+        # Read only; never wait for the transition lock or wake a component.
+        if self._closing or self._uncertain or self._map_rollback is not None:
+            denial = '지도 상태가 확인되지 않았습니다.'
+        elif self.local_only:
+            denial = SAVED_MAP_REQUIRED
+        elif not self._initialized or not self._map_initialized or self._mapping:
+            denial = MAP_SWITCHING
+        else:
+            denial = ''
+        response.success, response.message = not denial, denial
+        return response
+
+    def _call(self, client, request, label, *, read_only=False, interrupt=None,
+              response_timeout=None, confirm_state=False, deadline=None):
+        discovery_until = time.monotonic() + self.timeout if deadline is None else deadline
         while not client.service_is_ready():
-            if self._closing or time.monotonic() >= deadline:
+            if interrupt is not None:
+                interrupt()
+            if self._closing or time.monotonic() >= discovery_until:
                 raise RuntimeError(f'{label}: service unavailable')
+            self._advance_follow_inputs()
             time.sleep(0.02)
         try:
             future = client.call_async(request)
@@ -309,12 +359,20 @@ class RuntimeControl(Node):
             if not read_only:
                 self._uncertain = True
             raise
+        timeout = self.timeout if response_timeout is None else response_timeout
+        if deadline is not None:
+            timeout = min(timeout, deadline - time.monotonic())
         try:
-            return self._wait(future, label, self.timeout)
+            if confirm_state:
+                return self._wait_transition(client, request, future, label, timeout)
+            if interrupt is not None:
+                return self._wait(future, label, timeout, interrupt=interrupt)
+            return self._wait(future, label, timeout)
         except Exception:
             if read_only:
+                # No waiter owns this future after we return. Ignore late
+                # replies without invoking cancellation callbacks in this lock.
                 client.remove_pending_request(future)
-                future.cancel()
             else:
                 # Keep the original reply: timeout is not cancellation. Do
                 # not resend a mutation just because the machine is slow.
@@ -322,6 +380,69 @@ class RuntimeControl(Node):
                 self._uncertain = True
                 self._report_usage(f'{label}: response unconfirmed')
             raise
+
+    def _wait_transition(self, client, request, future, label, timeout):
+        # Only commands with a verified pre-transition state use this path.
+        # Check the postcondition within the original wait budget: a mission
+        # can already have expired by the time that budget is used up.
+        deadline = time.monotonic() + timeout
+        interval = min(self.startup_state_response_timeout, timeout / 2)
+        while True:
+            try:
+                return self._wait(future, label, min(interval, deadline - time.monotonic()))
+            except ResponseTimeout:
+                now = time.monotonic()
+                if now >= deadline:
+                    raise
+            verified = self._read_back_transition(
+                client, request, future, min(deadline, now + interval))
+            if future.done():
+                return future.result()  # An explicit refusal still takes precedence.
+            if (verified is not None and not self._closing and not self._recovery_pending
+                    and time.monotonic() < deadline):
+                client.remove_pending_request(future)
+                self.get_logger().warning(f'{label}: verified state without service reply')
+                return verified
+
+    def _read_back_transition(self, client, request, future, deadline):
+        if future.done() or self._closing or self._recovery_pending:
+            return None
+
+        def read(state_client, state_request, label):
+            return self._readback_call(state_client, state_request, label, deadline, future)
+
+        try:
+            if isinstance(request, ChangeState.Request):
+                for name, (state, change) in self._node_states.items():
+                    if (client is change
+                            and request.transition.id == Transition.TRANSITION_CONFIGURE):
+                        reply = read(state, GetState.Request(), name)
+                        if reply.current_state.id == State.PRIMARY_STATE_INACTIVE:
+                            return ChangeState.Response(success=True)
+                        return None
+            elif isinstance(request, ManageLifecycleNodes.Request):
+                for group, manager in self._managers.items():
+                    if client is manager:
+                        expected = request.command == ManageLifecycleNodes.Request.RESUME
+                        if (request.command in (ManageLifecycleNodes.Request.RESUME,
+                                                ManageLifecycleNodes.Request.PAUSE)
+                                and self._group_active(group, readback=read) == expected):
+                            return ManageLifecycleNodes.Response(success=True)
+                        return None
+        except Exception:
+            pass  # Readback is optional; retain the original unconfirmed command.
+        return None
+
+    def _readback_call(self, client, request, label, deadline, future):
+        def interrupt():
+            if future.done() or self._closing or self._recovery_pending:
+                raise RuntimeError(f'{label}: state readback interrupted')
+
+        interrupt()
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f'{label}: state readback unavailable')
+        return self._call(client, request, label, read_only=True, deadline=deadline,
+                          interrupt=interrupt)
 
     def _settle_command(self):
         if self._pending_command is None:
@@ -347,22 +468,28 @@ class RuntimeControl(Node):
         self._synced_demand = None
         return True
 
-    def _wait(self, future, label, timeout):
+    def _wait(self, future, label, timeout, *, interrupt=None):
         deadline = time.monotonic() + timeout
         while not future.done():
-            if self._closing or time.monotonic() >= deadline:
+            if interrupt is not None:
+                interrupt()
+            if self._closing:
                 raise RuntimeError(f'{label}: response unconfirmed')
+            if time.monotonic() >= deadline:
+                raise ResponseTimeout(f'{label}: response unconfirmed')
+            self._advance_follow_inputs()
             time.sleep(0.02)
         return future.result()
 
-    def _manage(self, client, command):
+    def _manage(self, client, command, *, confirm_state=False):
         request = ManageLifecycleNodes.Request(command=command)
-        if not self._call(client, request, 'Nav2 lifecycle').success:
+        if not self._call(client, request, 'Nav2 lifecycle',
+                          confirm_state=confirm_state).success:
             self._uncertain = True
             self._report_usage(f'Nav2 lifecycle rejected command {command}')
             raise RuntimeError(f'Nav2 lifecycle rejected command {command}')
 
-    def _map_provider(self, path, pose=None):
+    def _map_provider(self, path, pose=None, *, restore_on_start=True):
         self._map_initialized = False
         self._synced_demand = None
         self._publish_map(False, 'preparing map provider')
@@ -375,16 +502,22 @@ class RuntimeControl(Node):
         elif not self._localization_active:
             self._manage(self._localization, ManageLifecycleNodes.Request.RESUME)
             self._localization_active = True
+        with self._data_lock:
+            self._pose_not_before_ns = self.get_clock().now().nanoseconds
+            self._pose = None
+            self._pose_sequence += 1
+            self._cached_map_odom = None
+            self._cached_pose_sequence = -1
         reply = self._call(self._map_server, request, 'load map')
         if reply.result != LoadMap.Response.RESULT_SUCCESS:
             raise RuntimeError(f'map_server rejected {path}: {reply.result}')
         self.map_path = path
         self._publish_map(False, 'map loaded; preparing robot pose')
-        if pose is not None or path == self.default_map:
+        if pose is not None or path in (self.default_map, self.blank_map):
             before = self._pose_sequence
             request = SetInitialPose.Request()
             if pose is not None:
-                request.pose = pose
+                request.pose = deepcopy(pose)
             else:
                 request.pose.header.frame_id = 'map'
                 request.pose.pose.pose.orientation.w = 1.0
@@ -393,7 +526,7 @@ class RuntimeControl(Node):
             # Map-source replacement needs a real estimate, not just the
             # service acknowledgement. Normal idle never pauses AMCL.
             self._wait_amcl_pose(before)
-        elif self._relocalize is not None:
+        elif restore_on_start and self._relocalize is not None:
             deadline = time.monotonic() + self.timeout
             while not self._relocalize.server_is_ready():
                 if self._closing or time.monotonic() >= deadline:
@@ -462,7 +595,9 @@ class RuntimeControl(Node):
         self._map_initialized = True
         # Pose restore can temporarily wake motion without a mission owner.
         self._synced_demand = None
-        self._publish_map(True, 'map provider ready')
+        self._publish_map(
+            True, '지도 적용 완료 · 위치를 지정하거나 위치 보정을 실행하세요.'
+            if self._pose is None else 'map provider ready')
         if path != self.default_map:
             try:
                 remember_map(self.map_selection_file, path)
@@ -474,7 +609,7 @@ class RuntimeControl(Node):
         # Map RPCs also call _sync directly. A new attempt supersedes an old
         # retry; only its own confirmed refusal may schedule another one.
         self._sync_retry_at = None
-        capabilities = self._capabilities_now()
+        capabilities = self._enabled_capabilities(self._capabilities_now())
         if 'recovery' in capabilities:
             self._report_usage('manual recovery in progress')
             return
@@ -488,12 +623,26 @@ class RuntimeControl(Node):
                 self._uncertain = True
                 raise
             self._recovery_pending = False
-            capabilities = self._capabilities_now()
+            capabilities = self._enabled_capabilities(self._capabilities_now())
             if 'recovery' in capabilities:
                 self._report_usage('manual recovery in progress')
                 return
         if self._uncertain:
+            # Nav2 may still finish its transition remotely. Once tracking has
+            # no owner we can still stop its independent camera pipeline.
+            if 'follow_person' not in capabilities and any(
+                    self._processing_active[service] or service in self._processing_pending
+                    for service in PROCESSING_GROUPS['person_perception']):
+                try:
+                    self._process_group('person_perception', False, wait=False)
+                except ProcessingRejected as error:
+                    self._group_errors['person_perception'] = str(error)
+                    self._sync_retry_at = time.monotonic() + 1.0
+                except Exception as error:
+                    self._group_errors['person_perception'] = str(error)
             raise RuntimeError('previous lifecycle transition is unconfirmed')
+        if self._map_rollback is not None:
+            raise RuntimeError('previous map is being restored')
         demand = (frozenset(capabilities), self._mapping_ready)
         with self._data_lock:
             verify = self._verify_requested
@@ -506,30 +655,206 @@ class RuntimeControl(Node):
         self._ready_groups.clear()
         self._group_errors.clear()
         needed = required_groups(capabilities, self._mapping_ready)
+        eligible = needed
         if self._mapping and (capabilities - {'autoslam'}) & set(PROFILES):
             raise RuntimeError('mapping source handoff has not finished')
-        if 'planning' in needed and not (self._map_initialized or self._mapping_ready):
-            raise RuntimeError('map provider unavailable; select a valid map')
+        if 'planning' in needed and not self._mapping:
+            if not self._map_initialized:
+                self._group_errors['planning'] = 'map provider unavailable; select a valid map'
+            elif self._pose is None:
+                self._group_errors['planning'] = '로봇 위치를 먼저 지정하거나 위치 보정을 실행하세요.'
+            if 'planning' in self._group_errors:
+                eligible = required_groups(
+                    (capability for capability in capabilities
+                     if 'planning' not in PROFILES.get(capability, ())))
+        with self._data_lock:
+            self._checking_demand = demand
+        try:
+            self._sync_optional_modules(capabilities, eligible)
+            self._sync_groups(needed, eligible)
+        finally:
+            with self._data_lock:
+                self._checking_demand = None
+        self._synced_demand = demand
+        if self._group_errors:
+            self._sync_retry_at = time.monotonic() + 1.0
+        self._report_usage()
+
+    def _sync_groups(self, needed, eligible):
+        # ROS clients can be in flight together while the transition lock stays
+        # with one owner. Start the camera chain before waiting on Nav2, and
+        # advance it between lifecycle polls without creating another worker.
+        self._overlap_follow_inputs = 'person_perception' in eligible
+        try:
+            self._advance_follow_inputs()
+            self._wake_navigation(eligible)
+        finally:
+            self._overlap_follow_inputs = False
+
+        for group in PROCESSING_GROUPS:
+            if not self._optional_processing_available(group, needed):
+                continue
+            if group in self._ready_groups or group in self._group_errors:
+                continue
+            try:
+                if group in eligible:
+                    if (group == 'person_perception'
+                            and 'follow_person' not in self._capabilities_now()):
+                        continue
+                    self._process_group(group, True)
+                    self._ready_groups.add(group)
+                elif group not in needed:
+                    # Cleanup is best effort, without waiting for a dead
+                    # optional module before admitting unrelated navigation.
+                    self._process_group(group, False, wait=False)
+            except MotionPreparationPending:
+                raise
+            except Exception as error:
+                self._group_errors[group] = str(error)
+                if self._uncertain:
+                    raise
+            self._resolve_preparations()
+
+        self._pause_unused_navigation(needed)
+
+    def _configured_modules(self):
+        manager = getattr(self, '_on_demand', None)
+        return manager.configured_modules() if manager is not None else frozenset()
+
+    def _module_ready(self, module):
+        action = getattr(self, '_module_actions', {}).get(module)
+        group = MODULE_PROCESSING_GROUP[module]
+        return ((action is None or action.server_is_ready())
+                and (group is None or all(self._processing_clients[name].service_is_ready()
+                                          for name in PROCESSING_GROUPS[group])))
+
+    def _module_work_done(self, _future):
+        # Worker threads never wait for a ROS callback or own a transition.
+        with self._data_lock:
+            if self._closing:
+                return
+            self._verify_requested = True
+        self._demand_changed.trigger()
+
+    def _sync_optional_modules(self, capabilities, eligible):
+        configured = self._configured_modules()
+        if not configured:
+            return
+        manager = self._on_demand
+        self._settle_reaped_modules()
+        needed = required_modules(capabilities, self._mapping, configured)
+        for group, owner in PROCESSING_GROUP_MODULE.items():
+            if group not in eligible:
+                needed.discard(owner)
+        manager.mark_needed(needed)
+        for module, task in list(self._module_starts.items()):
+            if module not in needed and task.done():
+                self._module_starts.pop(module)
+        for module in sorted(needed):
+            if self._module_reaping is not None:
+                continue  # Wait asynchronously for the previous process to exit.
+            key = f'module:{module}'
+            task = self._module_starts.get(module)
+            if task is not None:
+                if not task.done():
+                    continue
+                try:
+                    task.result()
+                except Exception as error:
+                    self._group_errors[key] = str(error)
+                    continue
+                self._module_starts.pop(module)
+            running = manager.is_running(module)
+            if not running:
+                # A fresh process has not enabled any inputs from its predecessor.
+                self._clear_module_processing(module)
+            if running and self._module_ready(module):
+                self._ready_groups.add(key)
+                continue
+            task = self._module_workers.submit(
+                manager.ensure_started, module, is_ready=partial(self._module_ready, module),
+                closing=lambda: self._closing)
+            self._module_starts[module] = task
+            task.add_done_callback(self._module_work_done)
+
+    def _optional_processing_available(self, group, needed):
+        owner = PROCESSING_GROUP_MODULE.get(group)
+        if owner not in self._configured_modules():
+            return True
+        if f'module:{owner}' in self._ready_groups:
+            return True
+        if group in needed or self._module_reaping is not None:
+            return False
+        if self._on_demand.is_running(owner):
+            return True  # Shut off inputs before the idle timer stops the process.
+        self._clear_module_processing(owner)
+        return False
+
+    def _clear_module_processing(self, module):
+        self._ready_groups.discard(f'module:{module}')
+        group = MODULE_PROCESSING_GROUP[module]
+        if group is not None:
+            for service in PROCESSING_GROUPS[group]:
+                self._processing_active[service] = False
+                self._processing_pending.pop(service, None)
+
+    def _settle_reaped_modules(self):
+        task = self._module_reaping
+        if task is None or not task.done():
+            return
+        self._module_reaping = None
+        for module in task.result():
+            self._clear_module_processing(module)
+
+    def _reap_idle_modules(self):
+        configured = self._configured_modules()
+        if not configured:
+            return
+        self._settle_reaped_modules()
+        if self._module_reaping is not None:
+            return
+        protected = required_modules(self._capabilities_now(), self._mapping, configured)
+        protected.update(module for module, task in self._module_starts.items() if not task.done())
+        for group, owner in PROCESSING_GROUP_MODULE.items():
+            if group in self._group_errors or any(
+                self._processing_active[service] or service in self._processing_pending
+                for service in PROCESSING_GROUPS[group]
+            ):
+                protected.add(owner)
+        if self._on_demand.has_expired_idle(protected=protected):
+            self._module_reaping = self._module_workers.submit(
+                self._on_demand.reap_idle, protected=protected)
+            self._module_reaping.add_done_callback(self._module_work_done)
+
+    def _stop_optional_modules(self):
+        if self._module_workers is not None:
+            self._module_workers.shutdown(wait=True, cancel_futures=True)
+            self._on_demand.stop_all()
+
+    def _capability_requirements(self, capability):
+        module = MODULE_FOR_CAPABILITY.get(capability)
+        return (PROFILES[capability] + (f'module:{module}',)
+                if module in self._configured_modules() else PROFILES[capability])
+
+    def _advance_follow_inputs(self):
+        if not self._overlap_follow_inputs or self._closing or self._uncertain:
+            return
+        group = 'person_perception'
+        if (group in self._ready_groups or group in self._group_errors
+                or 'follow_person' not in self._capabilities_now()
+                or not self._optional_processing_available(group, {group})):
+            return
+        try:
+            if self._process_group(group, True, wait=False, defer=True):
+                self._ready_groups.add(group)
+        except Exception as error:
+            self._group_errors[group] = str(error)
+
+    def _wake_navigation(self, eligible):
         # Navigation and feature input processing sleep. map_server/AMCL stay
         # active: particles, location, TF and fall geometry need no wake logic.
-        manager = getattr(self, '_on_demand', None)
-        configured_modules = manager.configured_modules() if manager is not None else frozenset()
-        needed_modules = required_modules(capabilities, self._mapping, configured_modules)
-        if manager is not None and configured_modules:
-            for module in sorted(needed_modules):
-                try:
-                    manager.ensure_started(
-                        module,
-                        is_ready=partial(self._module_ready, module),
-                        closing=lambda: self._closing,
-                    )
-                    self._ready_groups.add(f'module:{module}')
-                except Exception as error:
-                    self._group_errors[f'module:{module}'] = str(error)
-                    if self._uncertain or self._closing:
-                        raise
         for group in ('motion', 'planning'):
-            if group not in needed:
+            if group not in eligible:
                 continue
             try:
                 # Native bond failure/recovery can change state without this
@@ -538,38 +863,21 @@ class RuntimeControl(Node):
                 if not self._active[group]:
                     if group == 'planning':
                         self._wait_map_tf()
-                    self._manage(self._managers[group], ManageLifecycleNodes.Request.RESUME)
+                    self._manage(self._managers[group], ManageLifecycleNodes.Request.RESUME,
+                                 confirm_state=True)
                     self._active[group] = True
                     if not self._group_active(group):
                         raise RuntimeError(f'{group}: activation was not confirmed')
                 self._ready_groups.add(group)
+            except MotionPreparationPending:
+                raise
             except Exception as error:
                 self._group_errors[group] = str(error)
                 if self._uncertain:
                     raise  # Never overlap an unconfirmed lifecycle command.
-        for group in PROCESSING_GROUPS:
-            owner_module = PROCESSING_GROUP_MODULE.get(group)
-            if (manager is not None and owner_module in configured_modules
-                    and not manager.is_running(owner_module)):
-                if group in needed:
-                    self._group_errors[group] = self._group_errors.get(
-                        f'module:{owner_module}',
-                        f'{owner_module}: on-demand module is not running')
-                    continue
-                self._clear_processing_state(group)
-                continue
-            try:
-                if group in needed:
-                    self._process_group(group, True)
-                    self._ready_groups.add(group)
-                else:
-                    # Cleanup is best effort, without waiting for a dead
-                    # optional module before admitting unrelated navigation.
-                    self._process_group(group, False, wait=False)
-            except Exception as error:
-                self._group_errors[group] = str(error)
-                if self._uncertain:
-                    raise
+            self._resolve_preparations()
+
+    def _pause_unused_navigation(self, needed):
         # Preserve the old conservative cleanup order: a busy former consumer
         # keeps its Nav2 dependencies awake until it confirms processing stop.
         # This must not prevent preparing an unrelated function above.
@@ -581,82 +889,31 @@ class RuntimeControl(Node):
                     try:
                         self._active[group] = self._group_active(group)
                         if self._active[group]:
-                            self._manage(self._managers[group], ManageLifecycleNodes.Request.PAUSE)
+                            self._manage(self._managers[group], ManageLifecycleNodes.Request.PAUSE,
+                                         confirm_state=True)
                             self._active[group] = False
+                    except MotionPreparationPending:
+                        raise
                     except Exception as error:
                         self._group_errors[group] = str(error)
                         if self._uncertain:
                             raise
-            if manager is not None and configured_modules:
-                manager.mark_needed(needed_modules)
-        self._synced_demand = demand
-        if self._group_errors:
-            self._sync_retry_at = time.monotonic() + 1.0
-        self._report_usage()
 
-    def _module_ready(self, module):
-        action = getattr(self, '_module_actions', {}).get(module)
-        if action is not None and not action.server_is_ready():
-            return False
-        group = MODULE_PROCESSING_GROUP.get(module)
-        if group is not None:
-            for service in PROCESSING_GROUPS[group]:
-                client = self._processing_clients.get(service)
-                if client is not None and not client.service_is_ready():
-                    return False
-        return True
-
-    def _clear_processing_state(self, group):
-        for service in PROCESSING_GROUPS[group]:
-            self._processing_active[service] = False
-            self._processing_pending.pop(service, None)
-
-    def _capability_requirements(self, capability):
-        requirements = list(PROFILES[capability])
-        manager = getattr(self, '_on_demand', None)
-        module = MODULE_FOR_CAPABILITY.get(capability)
-        if manager is not None and module and module in manager.configured_modules():
-            requirements.append(f'module:{module}')
-        return tuple(requirements)
-
-    def _reap_idle_modules(self):
-        manager = getattr(self, '_on_demand', None)
-        if manager is None or not manager.configured_modules():
-            return
-        capabilities = self._capabilities_now()
-        protected = required_modules(capabilities, self._mapping, manager.configured_modules())
-        for group, owner in PROCESSING_GROUP_MODULE.items():
-            if group in self._group_errors or any(
-                self._processing_active.get(service) for service in PROCESSING_GROUPS[group]
-            ):
-                protected.add(owner)
-        if not manager.has_expired_idle(protected=protected):
-            return
-        stopped = manager.reap_idle(protected=protected)
-        if stopped:
-            for module in stopped:
-                group = MODULE_PROCESSING_GROUP.get(module)
-                if group is not None:
-                    self._clear_processing_state(group)
-                self._ready_groups.discard(f'module:{module}')
-            self._report_usage()
-
-    def _stop_on_demand_modules(self):
-        manager = getattr(self, '_on_demand', None)
-        if isinstance(manager, OnDemandModuleManager):
-            manager.stop_all()
-
-    def _process_group(self, group, enabled, *, wait=True):
+    def _process_group(self, group, enabled, *, wait=True, defer=False):
         services = PROCESSING_GROUPS[group]
         for service in (services if enabled else reversed(services)):
+            if wait:
+                self._prioritize_motion()
             pending = self._processing_pending.get(service)
             if pending is not None:
                 previous, future = pending
                 if future is None:
                     raise RuntimeError(f'{service}: processing dispatch is unconfirmed')
                 if wait:
-                    self._wait(future, service, self.timeout)
+                    self._wait_processing(future, service)
                 if not future.done():
+                    if defer:
+                        return False
                     raise ProcessingRejected(f'{service}: processing response pending')
                 # Keep an exceptional/canceled transport result unresolved.
                 # It is not proof that the remote side effect did not occur.
@@ -670,6 +927,8 @@ class RuntimeControl(Node):
                 continue
             client = self._processing_clients[service]
             if not client.service_is_ready():
+                if defer:
+                    return False  # Allow discovery while Nav2 is waking.
                 raise ProcessingRejected(f'{service}: service unavailable')
             try:
                 future = client.call_async(SetBool.Request(data=enabled))
@@ -679,11 +938,13 @@ class RuntimeControl(Node):
             # Retain the response, even after timeout, and never send an
             # opposite command while this one can still finish remotely.
             self._processing_pending[service] = (enabled, future)
-            if wait:
-                self._wait(future, service, self.timeout)
-            elif not future.done():
-                future.add_done_callback(self._processing_changed)
             if not future.done():
+                future.add_done_callback(self._processing_changed)
+            if wait:
+                self._wait_processing(future, service)
+            if not future.done():
+                if defer:
+                    return False
                 raise ProcessingRejected(f'{service}: processing response pending')
             reply = future.result()
             self._processing_pending.pop(service)
@@ -691,24 +952,49 @@ class RuntimeControl(Node):
                 raise ProcessingRejected(
                     reply.message or f'{service}: processing change rejected')
             self._processing_active[service] = enabled
+        return True
 
-    def _processing_changed(self, _future):
-        # Resume cleanup on the actual response, not after a fixed sleep per
-        # receiver. This callback never sends a command or owns the control lock.
+    def _wait_processing(self, future, service):
+        self._wait(future, service, self.timeout, interrupt=self._prioritize_motion)
+
+    def _processing_changed(self, future):
+        # Revisit any still-pending work without invalidating the Nav2
+        # readback. A refusal must stay on the bounded retry timer.
+        try:
+            reply = future.result()
+        except Exception:
+            return
+        if reply is not None and reply.success:
+            self._demand_changed.trigger()
+
+    def _prioritize_motion(self):
         with self._data_lock:
-            self._verify_requested = True
-        self._demand_changed.trigger()
+            if self._mapping or self._checking_demand is None:
+                return
+            checked_demand = self._checking_demand[0]
+            if any((self._verify_requested or capability not in checked_demand)
+                   and capability in self._capabilities
+                   and PROFILES[capability] == ('motion',) and not future.done()
+                   for capability, _, _, future in self._preparations):
+                raise MotionPreparationPending()
 
-    def _group_active(self, group):
-        active = self._call(
-            self._manager_states[group], Trigger.Request(), group + ' state',
-            read_only=True).success
+    def _group_active(self, group, *, readback=None):
+        options = {'read_only': True}
+        if group == 'planning' and self._checking_demand is not None:
+            options['interrupt'] = self._prioritize_motion
+
+        def read(client, request, label):
+            if readback is not None:
+                return readback(client, request, label)
+            return self._call(client, request, label, **options)
+
+        # Nav2 serves is_active in the same mutually exclusive group as
+        # manage_nodes. Check the manager, then verify each member's state.
+        active = read(self._manager_states[group], Trigger.Request(), group + ' state').success
         expected = (State.PRIMARY_STATE_ACTIVE if active else State.PRIMARY_STATE_INACTIVE)
         names = MOTION_NODES if group == 'motion' else PLANNING_NODES
         for name in names:
-            state = self._call(
-                self._node_states[name][0], GetState.Request(), name,
-                read_only=True).current_state.id
+            state = read(self._node_states[name][0], GetState.Request(), name).current_state.id
             if state != expected:
                 raise RuntimeError(f'{group}: {name} lifecycle state is inconsistent ({state})')
         return active
@@ -758,10 +1044,10 @@ class RuntimeControl(Node):
             'capabilities': sorted(self._capabilities_now()),
             'localization_active': self._localization_active,
         }
-        manager = getattr(self, '_on_demand', None)
-        if manager is not None and manager.configured_modules():
-            payload['active_modules'] = manager.active_modules()
-            payload['on_demand_modules'] = sorted(manager.configured_modules())
+        configured = self._configured_modules()
+        if configured:
+            payload['active_modules'] = self._on_demand.active_modules()
+            payload['on_demand_modules'] = sorted(configured)
         self._publish_report(self._usage, payload)
 
     def _publish_report(self, publisher, payload):
@@ -778,6 +1064,19 @@ class RuntimeControl(Node):
             else:
                 self._pending_reports.pop(publisher)
 
+    def _startup_node_state(self, client, name):
+        quick_wait = self.startup_state_response_timeout
+        if quick_wait < self.timeout:
+            try:
+                return self._call(client, GetState.Request(), name, read_only=True,
+                                  response_timeout=quick_wait).current_state.id
+            except ResponseTimeout:
+                if self._closing:
+                    raise
+                self.get_logger().warning(f'{name}: startup get_state timed out; retrying')
+        # Keep the normal budget on the second read so a slow node can start.
+        return self._call(client, GetState.Request(), name, read_only=True).current_state.id
+
     def _tick(self):
         with self._report_lock:
             self._flush_reports_locked()
@@ -789,7 +1088,13 @@ class RuntimeControl(Node):
             return
         try:
             settled = self._settle_command() or self._settle_restore()
+            if self._restore_failed_selection():
+                return
+            retry_due = (self._sync_retry_at is not None
+                         and time.monotonic() >= self._sync_retry_at)
             if self._uncertain and not self._recovery_pending:
+                if retry_due:
+                    self._reconcile_demand()  # May stop perception; never mutate uncertain Nav2.
                 return
             if not self._initialized:
                 # Configure without activate: the Action endpoints exist while
@@ -798,12 +1103,12 @@ class RuntimeControl(Node):
                 for name, (state_client, change_client) in self._node_states.items():
                     if name in self._configured:
                         continue
-                    state = self._call(
-                        state_client, GetState.Request(), name, read_only=True).current_state.id
+                    state = self._startup_node_state(state_client, name)
                     if state == State.PRIMARY_STATE_UNCONFIGURED:
                         request = ChangeState.Request()
                         request.transition.id = Transition.TRANSITION_CONFIGURE
-                        if not self._call(change_client, request, f'configure {name}').success:
+                        if not self._call(change_client, request, f'configure {name}',
+                                          confirm_state=True).success:
                             raise RuntimeError(f'could not configure {name}')
                     elif state != State.PRIMARY_STATE_INACTIVE:
                         raise RuntimeError(f'{name}: unexpected startup state {state}')
@@ -817,8 +1122,7 @@ class RuntimeControl(Node):
                 # processing-refusal retries perform _sync.
                 if self._have_state:
                     self._reconcile_demand()
-            elif (settled or (self._sync_retry_at is not None
-                              and time.monotonic() >= self._sync_retry_at)):
+            elif settled or retry_due:
                 with self._data_lock:
                     self._verify_requested = True
                 self._reconcile_demand()
@@ -838,11 +1142,12 @@ class RuntimeControl(Node):
         # Only the existing state-change handler performs dependency changes.
         future = Future()
         timeout = self.timeout
-        manager = getattr(self, '_on_demand', None)
-        module = MODULE_FOR_CAPABILITY.get(capability)
-        if manager is not None and module and module in manager.configured_modules():
-            timeout = max(timeout, manager.start_timeout_s + 5.0)
+        if MODULE_FOR_CAPABILITY.get(capability) in self._configured_modules():
+            timeout = max(timeout, self._on_demand.start_timeout_s + 5.0)
         with self._data_lock:
+            if self.local_only and capability in SAVED_MAP_CAPABILITIES:
+                response.success, response.message = False, SAVED_MAP_REQUIRED
+                return response
             self._verify_requested = True
             # Do not let an earlier cached success resolve this new request
             # before its endpoints have been checked again.
@@ -858,14 +1163,21 @@ class RuntimeControl(Node):
 
     def _resolve_preparations(self, error=''):
         with self._data_lock:
-            current = (frozenset(self._capabilities), self._mapping_ready)
-            checked = not self._verify_requested and current == self._synced_demand
+            capabilities = self._enabled_capabilities(self._capabilities)
+            current = (frozenset(capabilities), self._mapping_ready)
+            checked = (not self._verify_requested
+                       and current in (self._synced_demand, self._checking_demand))
             for capability, response, deadline, future in self._preparations:
                 # Keep resolved RPCs until their coroutine actually returned.
                 if future.done():
                     continue
+                if self.local_only and capability in SAVED_MAP_CAPABILITIES:
+                    response.success, response.message = False, SAVED_MAP_REQUIRED
+                    future.set_result(response)
+                    continue
                 requirements = self._capability_requirements(capability)
-                ready = (self._initialized and capability in self._capabilities
+                ready = (self._initialized and self._map_rollback is None
+                         and capability in capabilities
                          and (capability == 'recovery'
                               or (not self._uncertain and checked
                                   and all(group in self._ready_groups
@@ -873,10 +1185,10 @@ class RuntimeControl(Node):
                 problem = error or (next((message for group in requirements
                                           if (message := self._group_errors.get(group))), '')
                                     if checked else '')
-                failed = (problem or self._closing or self._uncertain
-                          or time.monotonic() >= deadline)
+                expired = time.monotonic() >= deadline
+                failed = problem or self._closing or self._uncertain or expired
                 if ready or failed:
-                    response.success = bool(ready and not self._closing)
+                    response.success = bool(ready and not self._closing and not expired)
                     response.message = ('dependencies ready' if response.success else
                                         problem or 'mission demand/preparation unavailable')
                     # This private Future schedules the waiting ROS callback;
@@ -887,6 +1199,7 @@ class RuntimeControl(Node):
         deadline = time.monotonic() + self.timeout
         requested_at = self.get_clock().now().nanoseconds
         while not self._closing:
+            self._prioritize_motion()
             if self.tf.can_transform('map', 'base_footprint', Time()):
                 transform = self.tf.lookup_transform('map', 'base_footprint', Time())
                 stamp = Time.from_msg(transform.header.stamp).nanoseconds
@@ -894,6 +1207,7 @@ class RuntimeControl(Node):
                     return
             if time.monotonic() >= deadline:
                 raise RuntimeError('fresh map->base TF unavailable; set or restore the robot pose')
+            self._advance_follow_inputs()
             time.sleep(0.02)
         raise RuntimeError('runtime is shutting down')
 
@@ -948,6 +1262,11 @@ class RuntimeControl(Node):
                     raise RuntimeError('SLAM source is not reserved')
                 self._mapping_ready = True
                 self._sync()
+                missing = MAPPING_GROUPS - self._ready_groups
+                if missing:
+                    raise RuntimeError('; '.join(
+                        self._group_errors.get(group, f'{group} is not ready')
+                        for group in sorted(missing)))
                 self._publish_map(True, 'SLAM source ready')
                 response.success = True
             except Exception as error:
@@ -955,6 +1274,7 @@ class RuntimeControl(Node):
                 # consumers while AutoSLAM is already stopping its provider.
                 if self._mapping:
                     self._mapping_ready = False
+                    self._synced_demand = None
                     self._publish_map(False, str(error))
                 response.success, response.message = False, str(error)
                 self._report_usage(str(error))
@@ -987,29 +1307,64 @@ class RuntimeControl(Node):
         path = Path(request.map_url).expanduser()
         response.result = LoadMap.Response.RESULT_UNDEFINED_FAILURE
         changing_provider = False
+        previous = None
         with self._lock:
             try:
-                if not self._initialized or self._uncertain:
+                if not self._initialized or self._uncertain or self._map_rollback is not None:
                     raise RuntimeError('runtime preparation is not confirmed')
                 if self._mapping or self._capabilities_now() & set(PROFILES):
                     raise RuntimeError('finish motion/mapping before selecting a map')
                 if path.suffix not in ('.yaml', '.yml') or not path.is_file():
                     response.result = LoadMap.Response.RESULT_MAP_DOES_NOT_EXIST
                     return response
+                selected = str(path.resolve())
+                if self._map_initialized and selected == self.map_path:
+                    response.result = LoadMap.Response.RESULT_SUCCESS
+                    return response
+                previous = (self.map_path, self._pose) if self._map_initialized else None
                 changing_provider = True
                 self._reset_localization()
-                self._map_provider(str(path.resolve()))
-                self._sync()
+                self._map_provider(selected, restore_on_start=False)
                 response.result = LoadMap.Response.RESULT_SUCCESS
             except Exception as error:
                 self.get_logger().error(str(error))
                 if changing_provider:
+                    self._map_rollback = previous
                     self._publish_map(False, str(error))
                     self._report_usage(str(error))
+                    self._restore_failed_selection()
+            else:
+                # Map commit is complete. Later mission checks must not delay
+                # this LoadMap response.
+                self._demand_changed.trigger()
         return response
+
+    def _restore_failed_selection(self):
+        """Restore once, after the failed command is confirmed no longer in flight."""
+        if self._map_rollback is None:
+            return False
+        if self._uncertain or self._closing:
+            return True
+        path, pose = self._map_rollback
+        try:
+            self._reset_localization()
+            self._map_provider(path, pose, restore_on_start=False)
+        except Exception as error:
+            message = f'Previous map could not be restored: {error}'
+            self.get_logger().error(message)
+            self._publish_map(False, message)
+            self._report_usage(message)
+        finally:
+            # An unsuccessful rollback is reported and never retried in a loop.
+            self._map_rollback = None
+        if self._map_initialized:
+            self._demand_changed.trigger()
+        return True
 
     def _reset_localization(self):
         self._map_initialized = False
+        self._synced_demand = None
+        self._publish_map(False, 'changing map provider')
         # Nav2 RESET expects active nodes. PAUSE retained configuration; resume
         # before RESET rather than asking it to deactivate an inactive node.
         if self._localization_started:
@@ -1029,7 +1384,6 @@ class RuntimeControl(Node):
     def _pose_after_mapping(self):
         # Preserve the old map's coordinate system using continuous odometry;
         # SLAM may have chosen a different origin. No extra TF publisher.
-        from copy import deepcopy
         pose = deepcopy(self._restore_pose) or PoseWithCovarianceStamped()
         pose.header.frame_id = 'map'
         old = self._map_odom.transform
@@ -1070,11 +1424,12 @@ class RuntimeControl(Node):
         return result
 
     def _publish_map(self, ready, message):
-        # Legacy field is a view of the actual provider, never a manager gate.
+        # Status is informational. Admission reads live state via Trigger.
         self._publish_report(self._status, {
             'source': 'slam' if self._mapping else 'amcl', 'ready': ready,
             'mode': ('MAPPING' if self._mapping else 'LOCALIZATION') if ready else 'SWITCHING',
             'map': None if self._mapping else self.map_path, 'message': message,
+            'local_only': self.local_only,
         })
 
 
@@ -1082,7 +1437,7 @@ def main(args=None):
     """Run the common dependency owner independently of optional modules."""
     rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
     node = RuntimeControl()
-    executor = MultiThreadedExecutor(num_threads=4)
+    executor = MultiThreadedExecutor(num_threads=8)
     executor.add_node(node)
     signaled = False
 
@@ -1100,8 +1455,6 @@ def main(args=None):
         pass
     finally:
         node._closing = True
-        if isinstance(getattr(node, '_on_demand', None), OnDemandModuleManager):
-            node._stop_on_demand_modules()
         node._resolve_preparations()
         # Let awaited service callbacks send their final response before the
         # executor stops. Joining workers alone cannot resume a suspended RPC.
@@ -1111,6 +1464,8 @@ def main(args=None):
         # Humble does not join MultiThreadedExecutor's worker pool (#893).
         # Drain queued callbacks before destroying their ROS entities.
         executor._executor.shutdown(wait=True)
+        if getattr(node, '_module_workers', None) is not None:
+            node._stop_optional_modules()
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

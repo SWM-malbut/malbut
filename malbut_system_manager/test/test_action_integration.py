@@ -21,6 +21,7 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from malbut_interfaces.action import ExecuteMission, FollowPerson
 from malbut_interfaces.msg import SystemState
 from nav2_msgs.action import NavigateToPose
+from std_srvs.srv import Trigger
 from malbut_system_manager.models import MissionRecord
 from malbut_system_manager.system_manager_node import (
     SystemManagerNode,
@@ -336,6 +337,105 @@ def test_execute_preempt_finishes_old_goal_and_transient_state():
             node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
+
+
+def test_runtime_denial_does_not_preempt_running_follow():
+    """Reject before arbitration; a later allowed request can still preempt."""
+    service_name = '/test_check_admission'
+    rclpy.init(args=[
+        '--ros-args', '-p', f'admission_check_service:={service_name}',
+        '-p', 'admission_guarded_capabilities:=[relocalize,navigate_to_pose]',
+        '-p', 'disabled_capabilities:=[recovery]', '-p', 'goal_response_timeout_s:=0.5',
+    ])
+    downstream = _FollowPersonServer()
+    navigation = _NavigateToPoseServer()
+    manager = SystemManagerNode()
+    operator = Node('test_admission_client')
+    reason = '저장 지도를 선택해야 사용할 수 있습니다.'
+    admission = {'allow': False, 'delay': False}
+    entered = Event()
+    release = Event()
+
+    def check(_request, response):
+        entered.set()
+        if admission['delay']:
+            release.wait(TIMEOUT_S)
+        response.success = admission['allow']
+        response.message = reason if not response.success else ''
+        return response
+    client = ActionClient(operator, ExecuteMission, '/malbut/mission/execute')
+    nodes = (downstream, navigation, manager, operator)
+    executor = MultiThreadedExecutor(num_threads=6)
+    for node in nodes:
+        executor.add_node(node)
+    spin_thread = Thread(target=executor.spin, daemon=True)
+    spin_thread.start()
+
+    def submit(capability, arguments):
+        handle = _wait_future(client.send_goal_async(ExecuteMission.Goal(
+            capability_id=capability, arguments_yaml=arguments)))
+        assert handle.accepted
+        return handle
+
+    try:
+        assert client.wait_for_server(timeout_sec=TIMEOUT_S)
+        _wait_for_downstream_actions(manager, 'follow_person', 'navigate_to_pose')
+        follow = submit('follow_person', 'target_person_id: first\n')
+        assert downstream.started.wait(TIMEOUT_S)
+        following = follow.get_result_async()
+
+        # No live runtime: a guarded goal cannot displace a running mission.
+        location = submit('relocalize', '{method: 0}')
+        early = _wait_future(location.get_result_async())
+        assert early.status == GoalStatus.STATUS_ABORTED
+        assert '실행 조건' in early.result.message
+        assert not following.done()
+
+        # An unresponsive remote runtime must not also block the test client's
+        # own result callback group.
+        operator.create_service(
+            Trigger, service_name, check, callback_group=ReentrantCallbackGroup())
+        assert manager._admission_client.wait_for_service(timeout_sec=TIMEOUT_S)
+        location = submit('relocalize', '{method: 0}')
+        denied = _wait_future(location.get_result_async())
+        assert denied.status == GoalStatus.STATUS_ABORTED
+        assert denied.result.message == reason
+        assert not following.done()
+        assert len(manager._state.active_foreground) == 1
+        assert not manager._state.pending
+
+        retired = submit('recovery', '{}')
+        assert _wait_future(retired.get_result_async()).status == GoalStatus.STATUS_ABORTED
+        assert not following.done()
+
+        # A discovered service with no reply must also fail before arbitration.
+        admission.update(allow=True, delay=True)
+        entered.clear()
+        slow = submit('relocalize', '{method: 0}')
+        assert entered.wait(TIMEOUT_S)
+        assert _wait_future(slow.get_result_async()).status == GoalStatus.STATUS_ABORTED
+        assert not following.done()
+
+        entered.clear()
+        canceled = submit('relocalize', '{method: 0}')
+        assert entered.wait(TIMEOUT_S)
+        assert _wait_future(canceled.cancel_goal_async()).goals_canceling
+        assert _wait_future(canceled.get_result_async()).status == GoalStatus.STATUS_CANCELED
+        assert not following.done()
+        admission['delay'] = False
+        release.set()
+        allowed = submit('navigate_to_pose', '{pose: {pose: {position: {x: 1.0}}}}')
+        assert _wait_future(allowed.get_result_async()).status == GoalStatus.STATUS_SUCCEEDED
+        assert 'preempted' in _wait_future(following).result.message
+    finally:
+        release.set()
+        client.destroy()
+        executor.shutdown(timeout_sec=TIMEOUT_S)
+        spin_thread.join(timeout=TIMEOUT_S)
+        for node in reversed(nodes):
+            executor.remove_node(node)
+            node.destroy_node()
+        rclpy.shutdown()
 
 
 def test_pending_cancel_waits_for_rclpy_cancel_transition():

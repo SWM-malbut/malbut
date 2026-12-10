@@ -11,6 +11,12 @@ from malbut_reid.reid.base import AppearanceFeature, normalized_feature
 from .base import PersonTracker, TrackedDetection
 
 
+# Small match sets are cheaper to evaluate without allocating NumPy arrays.
+_BATCH_IOU_MIN_PAIRS = 64
+# Keep temporary array size bounded when missed tracks accumulate.
+_BATCH_IOU_TRACKS = 64
+
+
 def _cosine_distance(first: np.ndarray, second: np.ndarray) -> float:
     """Return bounded cosine distance for normalized descriptors."""
     similarity = float(np.dot(first, second))
@@ -121,6 +127,55 @@ def _association_quality(
     return appearance_weight * similarity + (1.0 - appearance_weight) * overlap
 
 
+def _box_coordinates(box: BoundingBox) -> Tuple[float, float, float, float]:
+    return box.left, box.top, box.right, box.bottom
+
+
+def _iou_candidates(
+    tracks: Sequence[_Track],
+    track_indices: Sequence[int],
+    detections: Sequence[ImageDetection],
+    detection_indices: Sequence[int],
+    threshold: float,
+) -> List[Tuple[float, int, int]]:
+    """Score geometry-only matches without predicting the same box per pair."""
+    boxes = np.array(
+        [_box_coordinates(detections[index].bbox) for index in detection_indices],
+        dtype=np.float64,
+    )
+    detection_area = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
+    candidates = []
+    for start in range(0, len(track_indices), _BATCH_IOU_TRACKS):
+        indices = track_indices[start:start + _BATCH_IOU_TRACKS]
+        predicted = np.array(
+            [_box_coordinates(tracks[index].predicted_box()) for index in indices],
+            dtype=np.float64,
+        )
+        track_area = (
+            (predicted[:, 2] - predicted[:, 0])
+            * (predicted[:, 3] - predicted[:, 1])
+        )
+        intersection_width = np.maximum(
+            0.0, np.minimum(predicted[:, 2, None], boxes[:, 2])
+            - np.maximum(predicted[:, 0, None], boxes[:, 0]),
+        )
+        intersection_height = np.maximum(
+            0.0, np.minimum(predicted[:, 3, None], boxes[:, 3])
+            - np.maximum(predicted[:, 1, None], boxes[:, 1]),
+        )
+        intersection = intersection_width * intersection_height
+        union = track_area[:, None] + detection_area - intersection
+        iou = np.divide(
+            intersection, union, out=np.zeros_like(intersection), where=union > 0.0,
+        )
+        rows, columns = np.nonzero(iou >= threshold)
+        candidates.extend(
+            (float(iou[row, column]), indices[row], detection_indices[column])
+            for row, column in zip(rows, columns)
+        )
+    return candidates
+
+
 def _greedy_matches(
     tracks: Sequence[_Track],
     track_indices: Sequence[int],
@@ -131,19 +186,27 @@ def _greedy_matches(
     appearance_threshold: float,
     appearance_weight: float,
 ) -> Tuple[List[Tuple[int, int]], List[int], List[int]]:
-    candidates = []
-    for track_index in track_indices:
-        for detection_index in detection_indices:
-            quality = _association_quality(
-                tracks[track_index],
-                detections[detection_index],
-                features[detection_index],
-                iou_threshold,
-                appearance_threshold,
-                appearance_weight,
-            )
-            if quality is not None:
-                candidates.append((quality, track_index, detection_index))
+    if (
+        len(track_indices) * len(detection_indices) >= _BATCH_IOU_MIN_PAIRS
+        and all(features[index] is None for index in detection_indices)
+    ):
+        candidates = _iou_candidates(
+            tracks, track_indices, detections, detection_indices, iou_threshold,
+        )
+    else:
+        candidates = []
+        for track_index in track_indices:
+            for detection_index in detection_indices:
+                quality = _association_quality(
+                    tracks[track_index],
+                    detections[detection_index],
+                    features[detection_index],
+                    iou_threshold,
+                    appearance_threshold,
+                    appearance_weight,
+                )
+                if quality is not None:
+                    candidates.append((quality, track_index, detection_index))
     candidates.sort(reverse=True)
     used_tracks = set()
     used_detections = set()
@@ -342,9 +405,16 @@ class ByteTrackTracker(PersonTracker):
             self._appearance_threshold,
             self._appearance_weight,
         )
-        low_matches, unmatched_tracks, _ = _greedy_matches(
+        # Weak detections may continue an established, still-observed track.
+        # They cannot confirm a tentative track or resurrect a missed one.
+        weak_eligible = [
+            index for index in unmatched_tracks
+            if self._tracks[index].hits >= self._min_confirmed_hits
+            and self._tracks[index].missed == 0
+        ]
+        low_matches, _, _ = _greedy_matches(
             self._tracks,
-            unmatched_tracks,
+            weak_eligible,
             detections,
             low,
             features,
@@ -363,7 +433,10 @@ class ByteTrackTracker(PersonTracker):
             )
             observed.append((track, detection_index))
 
+        weak_matched_tracks = {index for index, _ in low_matches}
         for track_index in unmatched_tracks:
+            if track_index in weak_matched_tracks:
+                continue
             track = self._tracks[track_index]
             track.bbox = track.predicted_box()
             track.missed += 1

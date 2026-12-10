@@ -286,8 +286,9 @@ test("the developer screen's map, follow and drive tools reach the map tab for t
   // 지도 관리 uses the developer screen's robot commands.
   assert.match(manager, /sendCommand\("mission_start", \{ capability: "autoslam", arguments: \{ map_name: stem \} \}\)/);
   assert.match(manager, /sendCommand\("runtime_start", \{ mode: "navigation", map \}\)/);
-  // Switching may turn the robot in place: the owner clears the way first (malbut_bringup README).
-  assert.match(manager, /window\.confirm\(`[^`]*제자리에서 한 바퀴 돌 수 있어요\. 주변을 비워 주세요\.`\)\) \{\s*void sendCommand\("runtime_start"/);
+  // Selecting a map loads it without automatically sending a relocalization goal.
+  assert.match(manager, /window\.confirm\(`[^`]*지도를 적용할까요\?`\)\) \{\s*void sendCommand\("runtime_start"/);
+  assert.match(manager, /switchToMap\(BLANK_MAP_ID\)/);
   assert.match(manager, /window\.confirm\(.*\) \{\s*void sendCommand\("map_delete", \{ map \}\);/s);
   assert.match(manager, /sendCommand\("mission_cancel"\)/);
   assert.match(manager, /if \(!\(await saveLabel\(`\$\{stem\}\.yaml`, name\)\)\) return;/, "named before AutoSLAM starts");
@@ -296,11 +297,11 @@ test("the developer screen's map, follow and drive tools reach the map tab for t
     assert.doesNotMatch(manager, developerOnly);
   }
   for (const copy of [
-    "지금 쓰는 지도", "없음 (빈 기본 지도)", "새 지도 만들기", "지도 이름", "만든 날짜·시간으로 채워져 있어요. 나중에 목록에서도 바꿀 수 있어요.",
+    "지금 쓰는 지도", "없음 (기본 지도)", "새 지도 만들기", "지도 이름", "만든 날짜·시간으로 채워져 있어요. 나중에 목록에서도 바꿀 수 있어요.",
     "지도 만들기 시작", "지도 만드는 중", "집을 둘러보고 있어요", "알아낸 면적 ", "아직 안 가 본 곳 ",
     "중지하면 지금까지 그린 지도는 저장되지 않아요.", "새 지도를 만들었어요", "이 지도 쓰기", "지도를 만들지 못했어요",
     "지도를 바꾸고 있어요", "주행 시스템이 꺼져 있어요", "사용 중", "이름 바꾸기", "삭제",
-    "지도 만들기를 멈췄어요", "지금은 빈 지도라, 아래 목록에서 쓰던 지도를 골라 주세요.",
+    "지도 만들기를 멈췄어요", "이번 지도는 저장되지 않았어요.",
     "지도를 지우면 그 지도의 방·구역도 함께 지워져요. 사용 중인 지도는 지울 수 없어요.",
     "수동 조작", "패드를 누른 채 끄는 만큼 빨라져요(최대 0.15m/s).", "손을 떼면 바로 멈추고, 장애물 앞에서는 말벗이 스스로 멈춰요.",
   ]) assert.ok(manager.includes(copy), copy);

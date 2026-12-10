@@ -60,6 +60,20 @@ def test_stale_id_cannot_override_nearest_current_camera_person():
     assert selected.observed_track_id == 'person-8'
 
 
+def test_existing_id_survives_crossing_before_an_unambiguous_reacquisition():
+    """The closest adjacent box cannot steal an established target."""
+    current = _candidate(1, 1.25, 0.85, 'old')
+    crossing = _candidate(0, 1.01, 0.99, 'other')
+    prediction = Point2D(1.0, 0.0)
+    assert select_target_candidate(
+        [crossing, current], prediction, preferred_track_id='old', maximum_residual_m=0.40,
+    ) == current
+    assert select_target_candidate(
+        [crossing, _candidate(2, 0.9, 0.95, 'third')], prediction,
+        preferred_track_id='old', maximum_residual_m=0.40,
+    ) is None
+
+
 def test_id_change_still_selects_the_nearest_visible_camera_person():
     """A stale Re-ID value cannot suppress a current camera observation."""
     selected = select_target_candidate(
@@ -95,19 +109,19 @@ def test_camera_lidar_fusion_rejects_a_neighboring_obstacle():
     ) is None
 
 
-def test_acquisition_with_robot_position_picks_closest_person_and_track_bonus_holds_lock():
-    """Crowd acquisition prefers nearest foreground person; track ID breaks close ties."""
+def test_visible_acquisition_keeps_confidence_and_requires_a_plausible_id_change():
+    """First acquisition is confident; continuity keeps an existing plausible ID."""
     acquired = select_target_candidate(
         [_candidate(0, 1.2, 0.60, 'near'), _candidate(1, 3.8, 0.95, 'far')],
         predicted_position=None,
-        robot_position=Point2D(0.0, 0.0),
     )
-    assert acquired is not None and acquired.observed_track_id == 'near'
+    assert acquired is not None and acquired.observed_track_id == 'far'
 
     kept = select_target_candidate(
         [_candidate(0, 2.05, 0.95, 'passerby'), _candidate(1, 2.25, 0.70, 'locked')],
         predicted_position=Point2D(2.0, 0.0),
         preferred_track_id='locked',
+        maximum_residual_m=0.50,
     )
     assert kept is not None and kept.observed_track_id == 'locked'
 
@@ -116,5 +130,6 @@ def test_acquisition_with_robot_position_picks_closest_person_and_track_bonus_ho
         [_candidate(0, 5.0, 0.99, 'locked'), _candidate(1, 1.1, 0.80, 'new')],
         predicted_position=Point2D(1.0, 0.0),
         preferred_track_id='locked',
+        maximum_residual_m=0.50,
     )
     assert continuous is not None and continuous.observed_track_id == 'new'

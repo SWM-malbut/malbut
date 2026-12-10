@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, type ReactNode } from "react";
-import type { RobotOperation } from "../robot-contract";
+import { BLANK_MAP_ID, type RobotOperation } from "../robot-contract";
 import type { RobotSnapshot } from "./robot-map-panel";
 import { VoiceAgentPanel } from "./voice-agent-panel";
 
@@ -46,7 +46,10 @@ export function ManagedRobotControls({ snapshot, isOwner, busy, sendCommand, goa
   const navigationReady = !recovering && !switching && running && runtime.mode === "navigation" && servers.manager === true;
   const mappingReady = !recovering && !switching && running && servers.manager === true && servers.autoslam === true;
   const inUse = !stopped && typeof runtime.map === "string" ? runtime.map : "";
+  const localOnly = localization.local_only === true;
   const knownMap = maps.some((map) => map.id === selectedMap);
+  const blankSelected = selectedMap === BLANK_MAP_ID;
+  const selectionInUse = blankSelected ? localOnly : selectedMap === inUse;
   const mission = (capability: string, args: Record<string, unknown>) => sendCommand("mission_start", { capability, arguments: args });
   const deleteMap = () => {
     if (window.confirm(`저장 지도 '${selectedMap}'을(를) 로봇에서 삭제할까요? 지도에 저장한 구역도 함께 지워지며 되돌릴 수 없습니다.`)) {
@@ -62,7 +65,7 @@ export function ManagedRobotControls({ snapshot, isOwner, busy, sendCommand, goa
       {Array.isArray(runtime.waiting) && runtime.waiting.length > 0 && <p>준비 대기: {runtime.waiting.join(", ")}</p>}
       {typeof localization.mode === "string" && <p>
         위치 추정: {LOCALIZATION_LABEL[localization.mode] ?? localization.mode}
-        {typeof localization.map === "string" ? ` · ${localization.map}` : ""}
+        {localOnly ? " · 빈 지도" : typeof localization.map === "string" ? ` · ${localization.map}` : ""}
         {localization.message ? ` · ${String(localization.message)}` : ""}
       </p>}
       <div className="robot-map-actions is-inline">
@@ -73,18 +76,19 @@ export function ManagedRobotControls({ snapshot, isOwner, busy, sendCommand, goa
         <button className="is-secondary" disabled={disabled || stopped || runtime.state === "STOPPING"} onClick={() => void sendCommand("runtime_stop")}>Bringup 종료</button>
       </div>
       {fallDetectionControl}
-      <label>저장 지도
+      <label>사용 지도
         <select value={selectedMap} onChange={(event) => setSelectedMap(event.target.value)}>
           <option value="">지도를 선택하세요</option>
+          <option value={BLANK_MAP_ID}>빈 지도 (저장 지도 없이 사용){localOnly ? " (사용 중)" : ""}</option>
           {maps.map((map) => <option key={String(map.id)} value={String(map.id)}>
             {String(map.name || map.id)}{map.id === inUse ? " (사용 중)" : ""}
           </option>)}
         </select>
       </label>
       <div className="robot-map-actions">
-        <button disabled={disabled || recovering || switching || !knownMap || !(stopped || running) || selectedMap === inUse}
+        <button disabled={disabled || recovering || switching || !(knownMap || blankSelected) || !(stopped || running) || selectionInUse}
           onClick={() => void sendCommand("runtime_start", { mode: "navigation", map: selectedMap })}>
-          {stopped ? "Bringup 시작 (선택한 지도)" : "위치 추정 전환 (선택한 지도)"}
+          {stopped ? "Bringup 시작 (선택한 지도)" : "선택한 지도 적용"}
         </button>
         <button className="is-danger" disabled={disabled || !knownMap || selectedMap === inUse} onClick={deleteMap}>
           선택한 지도 삭제
@@ -113,8 +117,9 @@ export function ManagedRobotControls({ snapshot, isOwner, busy, sendCommand, goa
         </select>
       </label>
       <div className="robot-map-actions">
-        <button disabled={disabled || !navigationReady} onClick={() => void mission("patrol", { thoroughness })}>순찰 시작</button>
+        <button disabled={disabled || !navigationReady || localOnly || servers.patrol === false} onClick={() => void mission("patrol", { thoroughness })}>순찰 시작</button>
       </div>
+      {localOnly && <small>순찰은 저장 지도를 선택하면 사용할 수 있습니다.</small>}
       {goal && <>
         <p>선택 위치: {goal.x.toFixed(2)}, {goal.y.toFixed(2)}m</p>
         <div className="robot-map-actions">

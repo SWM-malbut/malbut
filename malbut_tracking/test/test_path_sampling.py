@@ -10,6 +10,7 @@ from malbut_tracking.path_sampling import (
     initial_path_heading,
     path_length_m,
     path_to_standoff,
+    reuses_route,
 )
 from malbut_tracking.geometry import Point2D
 
@@ -20,6 +21,18 @@ def _pose(x, y):
     pose.pose.position.y = float(y)
     pose.pose.orientation.w = 1.0
     return pose
+
+
+def test_reuses_only_the_same_remaining_route_and_heading():
+    """A detour with the same goal must still be sent to Nav2."""
+    previous = Path(poses=[_pose(0, 0), _pose(1, 0), _pose(2, 0)])
+    remaining = Path(poses=[_pose(1.001, 0), _pose(2, 0)])
+    assert reuses_route(previous, remaining, 0.025, 0.10)
+    detour = Path(poses=[_pose(1, 0), _pose(1.5, 0.2), _pose(2, 0)])
+    assert not reuses_route(previous, detour, 0.025, 0.10)
+    remaining.poses[-1].pose.orientation.z = math.sin(0.5)
+    remaining.poses[-1].pose.orientation.w = math.cos(0.5)
+    assert not reuses_route(previous, remaining, 0.025, 0.10)
 
 
 def test_initial_path_heading_uses_actual_first_movement_direction():

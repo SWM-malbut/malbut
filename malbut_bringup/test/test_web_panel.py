@@ -61,6 +61,8 @@ def test_valid_commands_are_not_launched_by_validation():
     assert validate_command({'command': 'bringup_start', 'mode': 'mapping'})
     assert validate_command({'command': 'bringup_start', 'mode': 'navigation',
                              'map': 'home.yaml'})
+    assert validate_command({'command': 'bringup_start', 'mode': 'navigation',
+                             'map': '@blank'})
     assert validate_command({'command': 'bringup_stop'})
 
 
@@ -123,6 +125,26 @@ def test_stale_images_are_not_reported_as_live():
     data.frames['raw'] = (0, object())
     with pytest.raises(ValueError, match='recent'):
         data.jpeg('raw')
+
+
+def test_debug_preview_subscription_tracks_http_demand(monkeypatch):
+    """Polling may start from a miss, and idle panels stop receiving debug pixels."""
+    clock = [20.0]
+    monkeypatch.setattr('malbut_bringup.web_panel.time.monotonic', lambda: clock[0])
+    data = PanelData()
+    bridge = SimpleNamespace(
+        data=data, _debug_subscription=None, node=Mock(), topics={'debug_topic': '/preview'},
+    )
+    RosBridge._refresh_debug_subscription(bridge, object())
+    bridge.node.create_subscription.assert_not_called()
+    with pytest.raises(ValueError, match='recent'):
+        data.jpeg('debug')
+    RosBridge._refresh_debug_subscription(bridge, object())
+    assert bridge._debug_subscription is bridge.node.create_subscription.return_value
+    clock[0] += 5.1
+    RosBridge._refresh_debug_subscription(bridge, object())
+    bridge.node.destroy_subscription.assert_called_once()
+    assert bridge._debug_subscription is None
 
 
 def test_jpeg_accepts_rgb_row_padding():
@@ -417,6 +439,16 @@ def test_manager_does_not_make_missing_autoslam_executable():
     bridge._drain()
     assert bridge.data.requests[request_id]['state'] == 'ERROR'
     bridge.clients['manager'].send_goal_async.assert_not_called()
+
+
+def test_first_on_demand_autoslam_goes_to_manager_before_server_discovery():
+    bridge, _ = _bridge(manager_ready=True, autoslam_ready=False)
+    bridge.runtime_state = {'on_demand_modules': ['patrol', 'autoslam']}
+    request_id = bridge.submit(_command())
+    bridge._drain()
+    assert bridge.data.requests[request_id]['route'] == 'manager'
+    assert bridge.clients['manager'].send_goal_async.call_args.args[0].capability_id == 'autoslam'
+    bridge.clients['autoslam'].send_goal_async.assert_not_called()
 
 
 def test_startup_progress_appears_in_existing_runtime_message(monkeypatch):

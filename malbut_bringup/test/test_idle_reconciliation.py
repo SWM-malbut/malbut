@@ -7,7 +7,6 @@ The ROS-backed RuntimeControl tests cover generated messages and callbacks.
 
 import ast
 from concurrent.futures import Future
-from functools import partial
 import json
 from pathlib import Path
 import runpy
@@ -24,21 +23,22 @@ REPOSITORY = Path(__file__).resolve().parents[2]
 @pytest.fixture(params=('malbut_bringup', 'malbut_test/malbut_bringup'))
 def runtime(request):
     source = REPOSITORY / request.param / 'malbut_bringup/runtime_control.py'
-    on_demand = runpy.run_path(str(source.with_name('on_demand_modules.py')))
     tree = ast.parse(source.read_text())
-    constants = {'PROFILES', 'PROCESSING_GROUPS'}
+    on_demand = runpy.run_path(str(source.with_name('on_demand_modules.py')))
+    constants = {'PROFILES', 'PROCESSING_GROUPS', 'SAVED_MAP_CAPABILITIES'}
     selected = [node for node in tree.body if (
         isinstance(node, ast.Assign) and any(
             isinstance(target, ast.Name) and target.id in constants for target in node.targets)
         or isinstance(node, ast.FunctionDef) and node.name in (
             'required_groups', 'required_modules')
-        or isinstance(node, ast.ClassDef) and node.name in ('ProcessingRejected', 'RuntimeControl')
+        or isinstance(node, ast.ClassDef) and node.name in (
+            'ProcessingRejected', 'MotionPreparationPending', 'ResponseTimeout', 'RuntimeControl')
     )]
     selected[-1].bases = []
     now = [0.0]
     lifecycle = SimpleNamespace(Request=SimpleNamespace(PAUSE=1, RESUME=2))
     namespace = {
-        'json': json, 'partial': partial, 'time': SimpleNamespace(monotonic=lambda: now[0]),
+        'json': json, 'time': SimpleNamespace(monotonic=lambda: now[0]),
         'SetBool': SimpleNamespace(Request=SimpleNamespace),
         'ManageLifecycleNodes': lifecycle, 'String': SimpleNamespace,
         'MODULE_FOR_CAPABILITY': on_demand['MODULE_FOR_CAPABILITY'],
@@ -50,11 +50,15 @@ def runtime(request):
     node._lock = Lock()
     node._data_lock = Lock()
     node.timeout = 1.0
+    node.startup_state_response_timeout = 1.0
     node._report_lock = Lock()
     node._pending_reports = {}
     node._capabilities = set()
     node._have_state = True
     node._synced_demand = (frozenset({'patrol'}), False)
+    node._checking_demand = None
+    node._overlap_follow_inputs = False
+    node._preparations = []
     node._sync_retry_at = None
     node._verify_requested = False
     node._ready_groups = set()
@@ -64,9 +68,13 @@ def runtime(request):
     node._uncertain = False
     node._pending_command = None
     node._pending_restore = None
+    node._map_rollback = None
     node._closing = False
     node._mapping = False
     node._mapping_ready = False
+    node._pose = object()
+    node.map_path = '/maps/home.yaml'
+    node.blank_map = '/maps/blank_map.yaml'
     node._recovery_pending = False
     node._localization_active = True
     node._active = {'motion': True, 'planning': True}
@@ -144,7 +152,7 @@ def test_retry_uses_latest_demand_without_restarting_the_failed_patrol(runtime):
     node._call.return_value = SimpleNamespace(success=True)
     now[0] = 1.0
     node._tick()
-    node._manage.assert_called_once_with('planning', 1)
+    node._manage.assert_called_once_with('planning', 1, confirm_state=True)
     assert node._active == {'motion': True, 'planning': False}
     assert node._synced_demand == (frozenset({'manual_drive'}), False)
     assert node._sync_retry_at is None
@@ -154,7 +162,7 @@ def test_retry_uses_latest_demand_without_restarting_the_failed_patrol(runtime):
 def test_unknown_rpc_or_lifecycle_failure_is_not_retried(runtime, unconfirmed):
     node, now, _ = runtime
 
-    def fail(*_):
+    def fail(*_, **__):
         # Native _manage marks rejected/partial lifecycle changes uncertain;
         # an ambiguous processing dispatch is held by the fake transport here.
         node._uncertain = True
@@ -225,7 +233,7 @@ def test_direct_map_sync_failure_supersedes_an_old_processing_retry(runtime):
     node._on_demand_changed()
     node._call.return_value = SimpleNamespace(success=True)
 
-    def rejected(*_):
+    def rejected(*_, **__):
         node._uncertain = True
         raise RuntimeError('lifecycle rejected')
 
