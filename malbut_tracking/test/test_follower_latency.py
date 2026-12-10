@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 from geometry_msgs.msg import PoseStamped, TransformStamped
 from malbut_interfaces.action import FollowPerson
-from malbut_interfaces.msg import LidarClusterArray
+from malbut_interfaces.msg import LidarCluster, LidarClusterArray
 import pytest
 import rclpy
 from rclpy.context import Context
@@ -14,6 +14,7 @@ from std_msgs.msg import String
 from tf2_ros import Buffer, TransformException
 from vision_msgs.msg import Detection3D, Detection3DArray, ObjectHypothesisWithPose
 
+from malbut_tracking.costmap_tracking import ObstacleCluster, ObstacleTargetTracker
 from malbut_tracking.geometry import Point2D
 from malbut_tracking.person_follower_node import FollowState, PersonFollowerNode
 
@@ -51,6 +52,8 @@ def _follower():
         'camera_lidar_fusion_freshness_s': 0.40,
         'camera_lidar_extent_padding_m': 0.15,
         'camera_lidar_range_gate_m': 1.0,
+        'dynamic_rebind_minimum_speed_mps': 0.1,
+        'lidar_candidate_gate_m': 0.7,
     }
     follower = SimpleNamespace(
         _global_frame='map', _odometry_frame='odom', _robot_frame='base',
@@ -287,7 +290,7 @@ def test_old_lidar_frame_is_rejected_before_tracker_and_motion_updates():
     (False, True, FollowPerson.Goal.VISIBLE_PERSON, False),
     (False, False, FollowPerson.Goal.REGISTERED_PERSON, True),
 ])
-def test_visible_person_continues_only_the_existing_lidar_track(local_only, observed, mode, guess):
+def test_visible_person_never_guesses_without_a_target_region(local_only, observed, mode, guess):
     follower = _follower()
     label = SimpleNamespace(track=SimpleNamespace(confirmed=True))
     follower._local_only = local_only
@@ -308,6 +311,7 @@ def test_visible_person_continues_only_the_existing_lidar_track(local_only, obse
 
     PersonFollowerNode._on_lidar_clusters(follower, message)
 
+    follower._obstacle_tracker.handoff_walking_target.assert_not_called()
     if not guess:
         follower._rebind_unique_moving_lidar_target.assert_not_called()
         follower._bind_predicted_lidar_target.assert_not_called()
@@ -318,6 +322,42 @@ def test_visible_person_continues_only_the_existing_lidar_track(local_only, obse
             label, 20_000_000_000, allow_camera_negative_rebind=guess)
     else:
         follower._accept_lidar_continuation.assert_not_called()
+
+
+@pytest.mark.parametrize('local_only', [True, False])
+def test_visible_handoff_reaches_normal_lidar_control_without_overriding_rgb(local_only):
+    follower = _follower()
+    follower._local_only = local_only
+    follower._tracking_source = 'lidar'
+    follower._last_camera_seen_s = 18.0
+    follower._fresh_precise_camera_position = Mock(return_value=None)
+    tracker = follower._obstacle_tracker = ObstacleTargetTracker()
+    for i in range(11):
+        x = 1.0 + 0.04 * i
+        tracker.update([ObstacleCluster(Point2D(x, y), 6, 0.08) for y in (-0.15, 0.15)],
+                       19.0 + i / 10)
+    old = tracker.bind('person-1', Point2D(1.4, -0.15), 'camera-id')
+    follower._lidar_candidate_center = lambda stamp: tracker.predict_target(stamp, 0.4)
+    follower._accept_lidar_proximity = Mock(return_value=False)
+    follower._accept_lidar_continuation = Mock()
+    follower._publish_track_markers = Mock()
+    for i in range(1, 7):
+        message = LidarClusterArray()
+        message.header.frame_id = 'map'
+        message.header.stamp.sec = 20
+        message.header.stamp.nanosec = i * 100_000_000
+        leg = LidarCluster(point_count=3, extent_m=0.08)
+        leg.position.x, leg.position.y = 1.4 + 0.04 * i, 0.15
+        message.clusters = [leg]
+        follower._now_seconds.return_value = 20 + i / 10
+        PersonFollowerNode._on_lidar_clusters(follower, message)
+        label = tracker.target
+        assert label.label == old.label and label.track.track_id != old.track.track_id
+        assert label.track.misses == 0
+        follower._accept_lidar_continuation.assert_called_with(
+            label, 20_000_000_000 + message.header.stamp.nanosec,
+            allow_camera_negative_rebind=False)
+    assert follower._accept_lidar_continuation.call_count == 6
 
 
 def test_accepted_delayed_camera_frame_keeps_its_original_observation_time():

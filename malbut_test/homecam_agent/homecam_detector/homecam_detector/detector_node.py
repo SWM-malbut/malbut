@@ -74,6 +74,8 @@ class HomecamDetectorNode(Node):
             raise ValueError("invalid detector configuration: " + "; ".join(errors))
         self._fall_control = FallPoseControl(self._config.fall_runtime_id)
         self._fall_active = False
+        self._demo_session = ""
+        self._demo_deadline = 0.0
 
         self._bridge = CvBridge()
         self._depth_lock = threading.Lock()
@@ -205,6 +207,10 @@ class HomecamDetectorNode(Node):
         self._poses_publisher = self.create_publisher(
             String, "/homecam/person_poses", rclpy.qos.qos_profile_sensor_data
         )
+        self._demo_poses = self.create_publisher(
+            String, "/malbut/demo/person_poses", rclpy.qos.qos_profile_sensor_data
+        )
+        self.create_subscription(String, "/malbut/demo/lease", self._on_demo_lease, 1)
         # Local experimental contract, not the proposed typed F05 interface.
         self._fall_candidates_publisher = self.create_publisher(
             String, "/homecam/fall_candidates", 10
@@ -351,6 +357,21 @@ class HomecamDetectorNode(Node):
     def _on_fall_status(self, message) -> None:
         if self._fall_control.receive(message):
             self._refresh_fall_control()
+
+    def _on_demo_lease(self, message) -> None:
+        try:
+            session, deadline = json.loads(message.data)
+            if (not isinstance(session, str) or type(deadline) not in (float, int)
+                    or not math.isfinite(deadline)):
+                return
+        except (ValueError, TypeError, OverflowError):
+            return
+        now = time.monotonic()
+        if not self._fall_active and (session != self._demo_session or now >= self._demo_deadline):
+            self._pose_tracker.reset()
+            self._pose_frame_context = self._last_pose_source_stamp = None
+        self._demo_session = session
+        self._demo_deadline = min(now + 20.0, deadline) if session else 0.0
 
     def _refresh_fall_control(self) -> bool:
         active = self._fall_control.active()
@@ -533,6 +554,8 @@ class HomecamDetectorNode(Node):
             )
             return
         depth_by_pose = self._publish_tracked_poses(result, image_message, expired=expired)
+        if not self._fall_active:
+            return
         # Compatibility output only: same high threshold and strongest person.
         # New multi-person consumers MUST use /homecam/person_poses instead.
         pose = next((p for p in poses
@@ -564,6 +587,20 @@ class HomecamDetectorNode(Node):
     def _publish_tracked_poses(
         self, result: PoseTrackingResult, image_message, *, status="ok", expired=()
     ) -> Dict[int, Dict[str, object]]:
+        if not self._fall_active and image_message is not None:
+            # Viewer-only: no depth sampling, legacy pose, fall rules or VLM inputs.
+            if time.monotonic() < self._demo_deadline:
+                payload = {
+                    "status": status, "frameId": image_message.header.frame_id,
+                    "captureStamp": {"sec": image_message.header.stamp.sec,
+                                     "nanosec": image_message.header.stamp.nanosec},
+                    "persons": [{"trackId": t.track_id, "state": t.state, "observed": True,
+                                 "confidenceLevel": t.confidence_level, "pose": t.pose.as_dict()}
+                                for t in result.tracks if t.pose is not None],
+                    "unassigned": [],
+                }
+                self._demo_poses.publish(String(data=_encode_bounded_poses_json(payload)))
+            return {}
         persons = []
         depth_by_pose: Dict[int, Dict[str, object]] = {}
         for track in result.tracks:
@@ -624,7 +661,7 @@ class HomecamDetectorNode(Node):
         self._fall_candidates_publisher.publish(message)
 
     def _on_image(self, message: Image) -> None:
-        if not self._refresh_fall_control():
+        if not self._refresh_fall_control() and time.monotonic() >= self._demo_deadline:
             return
         # Check the rate limit before conversion: frames between pose samples
         # have no other consumer in this node.
@@ -638,9 +675,10 @@ class HomecamDetectorNode(Node):
             # budget just because no inference was reached.
             self._pose_gate.should_infer(pose_sample_time)
             self.get_logger().error(f"Cannot convert camera frame: {error}")
-            self._publish_fall_candidates(
-                PoseTrackingResult((), (), ()), message, [], "invalid_image", ()
-            )
+            if self._fall_active:
+                self._publish_fall_candidates(
+                    PoseTrackingResult((), (), ()), message, [], "invalid_image", ()
+                )
             return
 
         self._observe_person_pose(

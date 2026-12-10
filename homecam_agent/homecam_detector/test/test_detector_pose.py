@@ -51,6 +51,7 @@ def node(monkeypatch):
         now=1.0,
         _config=DetectorConfig(fall_runtime_id='vlm-1', pose_model_path='test.onnx'),
         _fall_active=False,
+        _demo_session="", _demo_deadline=0.0, _demo_poses=Mock(),
         _bridge=Mock(),
         _pose_estimator=Mock(),
         _pose_gate=PersonPoseGate(5.0),
@@ -78,7 +79,7 @@ def node(monkeypatch):
         "_publish_tracked_poses",
         "_publish_fall_candidates",
         "_reset_pose_state", "_on_parameter_update",
-        "_on_fall_status", "_refresh_fall_control",
+        "_on_fall_status", "_refresh_fall_control", "_on_demo_lease",
     ):
         setattr(value, name, MethodType(
             getattr(detector_node.HomecamDetectorNode, name), value
@@ -181,6 +182,41 @@ def test_parameter_updates_cannot_enable_pose(node):
     assert not result.successful
     node._on_image(camera_image(node))
     node._pose_estimator.estimate_all.assert_not_called()
+
+
+def test_viewer_gets_only_pose_while_fall_is_off_then_expires(node):
+    set_vlm_status(node, allowed=False)
+    for pub in (node._poses_publisher, node._pose_publisher, node._fall_candidates_publisher):
+        pub.reset_mock()
+    node._on_demo_lease(SimpleNamespace(data=json.dumps(["demo", node.now + 1])))
+    for i in range(60):
+        node.now = 1 + i / 30
+        node._on_image(camera_image(node))
+    assert node._pose_estimator.estimate_all.call_count == 5
+    assert node._demo_poses.publish.call_count == 5
+    view = json.loads(node._demo_poses.publish.call_args.args[0].data)
+    assert view["status"] == "ok" and view["frameId"] == "test-camera"
+    assert view["persons"][0]["observed"] and view["persons"][0]["pose"]["box"]
+    node._poses_publisher.publish.assert_not_called()
+    node._pose_publisher.publish.assert_not_called()
+    node._fall_candidates_publisher.publish.assert_not_called()
+    node._depth_evidence.assert_not_called()
+
+
+def test_viewer_does_not_duplicate_inference_or_enable_fall_outputs(node):
+    node._on_demo_lease(SimpleNamespace(data='["demo", 12]'))
+    node._on_image(camera_image(node))
+    node._demo_poses.publish.assert_not_called()
+    assert multi_payload(node)["status"] == "ok"
+    set_vlm_status(node, allowed=False)
+    node.now += 0.3
+    node._on_image(camera_image(node))
+    node._demo_poses.publish.assert_called_once()
+    assert multi_payload(node)["status"] == "disabled"
+    node._on_demo_lease(SimpleNamespace(data='["", 0]'))
+    node.now += 0.3
+    node._on_image(camera_image(node))
+    assert node._pose_estimator.estimate_all.call_count == 2
 
 
 def test_pose_is_rate_limited(node):
