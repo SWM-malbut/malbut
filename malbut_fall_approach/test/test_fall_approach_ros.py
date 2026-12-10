@@ -122,7 +122,7 @@ class FakeNav2:
 
 @pytest.fixture
 def ros():
-    rclpy.init()
+    rclpy.init(domain_id=214)
     node = FallApproachNode()
     fake = Node('fake_nav2_and_tf')
     broadcaster = tf2_ros.StaticTransformBroadcaster(fake)
@@ -148,7 +148,6 @@ def ros():
     thread = threading.Thread(target=executor.spin, daemon=True)
     thread.start()
     client = ActionClient(fake, interfaces.FallApproach, '/malbut/falls/approach')
-    assert client.wait_for_server(timeout_sec=5)
 
     def send(*, hold_s=0.0, **fields):
         """Send a goal; once it holds after its drive, wait hold_s and cancel it."""
@@ -207,15 +206,19 @@ def ros():
             time.sleep(0.02)
         assert node.grid is not None
 
-    deadline = time.monotonic() + 5
-    while node._pose() is None and time.monotonic() < deadline:
-        time.sleep(0.05)
-    yield node, fake, send, statuses, costmap
-    node.closing.set()
-    executor.shutdown()
-    node.destroy_node()
-    fake.destroy_node()
-    rclpy.shutdown()
+    try:
+        assert client.wait_for_server(timeout_sec=5)
+        deadline = time.monotonic() + 5
+        while node._pose() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        yield node, fake, send, statuses, costmap
+    finally:
+        node.closing.set()
+        executor.shutdown()
+        node.destroy_node()
+        fake.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 def test_drives_to_one_metre_before_the_spot_faces_it_and_goes_back(ros):

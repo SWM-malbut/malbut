@@ -30,6 +30,7 @@ from malbut_system_manager.system_manager_node import (
 
 
 TIMEOUT_S = 8.0
+TEST_DOMAIN_ID = 215
 
 
 @pytest.mark.parametrize('value', [0.0, -1.0, float('inf'), float('nan')])
@@ -217,7 +218,7 @@ def _wait_for_downstream_actions(manager, *capability_ids):
 
 def test_execute_preempt_finishes_old_goal_and_transient_state():
     """Replacing a mission finishes its public goal without client cancel."""
-    rclpy.init()
+    rclpy.init(domain_id=TEST_DOMAIN_ID)
     downstream = _FollowPersonServer()
     navigation = _NavigateToPoseServer()
     manager = SystemManagerNode()
@@ -346,7 +347,7 @@ def test_runtime_denial_does_not_preempt_running_follow():
         '--ros-args', '-p', f'admission_check_service:={service_name}',
         '-p', 'admission_guarded_capabilities:=[relocalize,navigate_to_pose]',
         '-p', 'disabled_capabilities:=[recovery]', '-p', 'goal_response_timeout_s:=0.5',
-    ])
+    ], domain_id=TEST_DOMAIN_ID)
     downstream = _FollowPersonServer()
     navigation = _NavigateToPoseServer()
     manager = SystemManagerNode()
@@ -440,7 +441,7 @@ def test_runtime_denial_does_not_preempt_running_follow():
 
 def test_pending_cancel_waits_for_rclpy_cancel_transition():
     """An immediately completed pending cancel must remain CANCELED."""
-    rclpy.init()
+    rclpy.init(domain_id=TEST_DOMAIN_ID)
     downstream = _FollowPersonServer(cancel_delay_s=0.5)
     navigation = _NavigateToPoseServer()
     manager = _DelayedCancelManager()
@@ -556,7 +557,7 @@ def test_resource_preemption_keeps_unrelated_foreground_running(tmp_path):
             yaml.safe_dump(manifest), encoding='utf-8',
         )
 
-    rclpy.init()
+    rclpy.init(domain_id=TEST_DOMAIN_ID)
     first = _ResourceActionServer('base_first', hold_cancel=True)
     next_base = _ResourceActionServer('base_next')
     speaker = _ResourceActionServer('speaker')
