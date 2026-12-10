@@ -10,6 +10,7 @@ import { getRuntimeEnvironment } from "./runtime-env";
 // Fragments are listed a little after ingestion; only then is a result final.
 const FINAL_AFTER_MS = 2 * 60_000;
 const CACHE_LIMIT = 2000;
+const MAX_UNCACHED_LOOKUPS_PER_REQUEST = 40;
 const final = new Map<string, ClipPlaybackState>();
 
 export function clipCoverageCheck(deviceId: string): ClipCheck | undefined {
@@ -22,11 +23,14 @@ export function clipCoverageCheck(deviceId: string): ClipCheck | undefined {
   }
   if (!streamArn) return undefined;
   const stream = streamArn;
+  let uncachedLookups = 0;
   return async (startAt, endAt, recorded) => {
     if (recorded !== "available" && recorded !== "partial") return recorded;
     const key = `${deviceId}|${stream}|${startAt}|${endAt}`;
     const known = final.get(key);
     if (known) return known;
+    if (uncachedLookups >= MAX_UNCACHED_LOOKUPS_PER_REQUEST) return recorded;
+    uncachedLookups += 1;
     let ranges;
     try {
       ranges = await requestBrokerEventCoverage({ deviceId, streamArn: stream, startAt, endAt });

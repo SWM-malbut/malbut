@@ -15,6 +15,7 @@ from dataclasses import replace
 import json
 import math
 from pathlib import Path
+import signal
 import threading
 import time
 
@@ -35,6 +36,7 @@ from rcl_interfaces.srv import GetParameters, SetParametersAtomically
 from rclpy.qos import (
     DurabilityPolicy, qos_profile_sensor_data, QoSProfile, ReliabilityPolicy,
 )
+from rclpy.signals import SignalHandlerOptions
 from rclpy.time import Time
 from sensor_msgs.msg import LaserScan
 from std_msgs.msg import String
@@ -195,6 +197,7 @@ class Relocalization(Node):
         self.initial_stamp = 0
         self.estimate = None
         self.busy = False
+        self._closing = threading.Event()
         self.amcl_active = False
         self.state_future = None
         self.state_requested = 0.0
@@ -785,7 +788,7 @@ class Relocalization(Node):
             except (Canceled, RelocalizationError):
                 # An acceptance delivered after cancellation still owns motion.
                 late = self._wait_motion(sent, 'late Spin acceptance')
-                if late.accepted:
+                if late is not None and late.accepted:
                     late.cancel_goal_async()
                     self._wait_motion(late.get_result_async(), 'late Spin cancellation')
                 raise
@@ -843,13 +846,22 @@ class Relocalization(Node):
         """Keep this Action and its dependencies until owned motion really ends."""
         warn_at = time.monotonic() + RESTORE_TIMEOUT_S
         warned = False
+        closing = getattr(self, '_closing', None)
+        shutdown_deadline = None
         while not future.done():
             self._check(None)
-            if not warned and time.monotonic() >= warn_at:
+            now = time.monotonic()
+            if not warned and now >= warn_at:
                 self.get_logger().warning(f'{label} is unconfirmed; retaining motion ownership')
                 warned = True
+            if closing is not None and closing.is_set():
+                if shutdown_deadline is None:
+                    shutdown_deadline = now + RESTORE_TIMEOUT_S + 3.0
+                if now >= shutdown_deadline:
+                    self.get_logger().warning(f'{label} timed out during shutdown')
+                    break
             time.sleep(0.05)
-        return future.result()
+        return future.result() if future.done() else None
 
     def _call(self, client, label, deadline, handle=None):
         return self._rpc(client, Empty.Request(), handle, deadline, label)
@@ -867,7 +879,9 @@ class Relocalization(Node):
             raise RelocalizationError(f'{label} failed: {error}') from error
 
     def _check(self, handle):
-        if handle is not None and handle.is_cancel_requested:
+        closing = getattr(self, '_closing', None)
+        if handle is not None and (handle.is_cancel_requested
+                                   or (closing is not None and closing.is_set())):
             raise Canceled('relocalization canceled')
         if not rclpy.ok(context=self.context):
             raise RelocalizationError('relocalization server is shutting down')
@@ -897,7 +911,14 @@ class Relocalization(Node):
 
 def main(args=None):
     """Serve relocalization; publish only /initialpose, never velocity."""
-    rclpy.init(args=args)
+    # Keep ROS communication alive long enough to cancel Spin and restore AMCL limits.
+    rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
+
+    def interrupt(_signum, _frame):
+        raise KeyboardInterrupt
+
+    previous_int = signal.signal(signal.SIGINT, interrupt)
+    previous_term = signal.signal(signal.SIGTERM, interrupt)
     node = None
     executor = MultiThreadedExecutor(num_threads=4)
     try:
@@ -907,12 +928,19 @@ def main(args=None):
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
-        executor.shutdown()
+        if node is not None:
+            node._closing.set()
+            shutdown_deadline = time.monotonic() + RESTORE_TIMEOUT_S + 5.0
+            while rclpy.ok() and node.busy and time.monotonic() < shutdown_deadline:
+                executor.spin_once(timeout_sec=0.1)
+        executor.shutdown(timeout_sec=2.0)
         # Humble's executor does not join its worker pool. Drain callbacks
         # before destroying the ROS handles those callbacks may still use.
         executor._executor.shutdown(wait=True)
         if node is not None:
             node.save_latest()
             node.destroy_node()
+        signal.signal(signal.SIGINT, previous_int)
+        signal.signal(signal.SIGTERM, previous_term)
         if rclpy.ok():
             rclpy.shutdown()

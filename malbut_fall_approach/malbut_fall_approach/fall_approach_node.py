@@ -27,6 +27,7 @@ from rclpy.executors import MultiThreadedExecutor, SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.parameter import Parameter
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data, ReliabilityPolicy
+from rclpy.signals import SignalHandlerOptions
 from rclpy.time import Time
 from std_msgs.msg import String
 from tf2_ros import Buffer, TransformException, TransformListener
@@ -156,7 +157,11 @@ class FallApproachNode(Node):
                 outcome, detail = 'timeout', f'not done within {limit:.0f} s'
             except Canceled:
                 outcome, detail, canceled = 'failed', 'canceled', True
-            self._settle_child()
+            except Exception as error:
+                self.get_logger().error(f'Fall approach failed unexpectedly: {error}')
+                outcome, detail = 'failed', 'unexpected error'
+            finally:
+                self._settle_child()
             if request.phase != 'hold':
                 self._publish(request, outcome)
             if not canceled and request.phase in HOLDING_PHASES:
@@ -211,7 +216,14 @@ class FallApproachNode(Node):
             places = [p for p in places if can_stand(grid, p) and sight_clear(grid, p, target)]
             places = filter_reachable(grid, (robot.x, robot.y), places)
         planned = False
+        closing = getattr(self, 'closing', None)
         for place in places[:APPROACH_PLANS]:
+            if (handle.is_cancel_requested
+                    or (closing is not None and closing.is_set())
+                    or not rclpy.ok()):
+                raise Canceled()
+            if time.monotonic() > deadline:
+                raise Timeout()
             path = self._plan(handle, robot, place, deadline,
                               yaw=math.atan2(target[1] - place[1], target[0] - place[0]))
             if path is None:
@@ -227,6 +239,12 @@ class FallApproachNode(Node):
             if abs(radius - request.standoff_m) < 0.01:
                 return 'arrived', ''
             return 'arrived', f'{radius:.1f} m from the spot'
+        if (handle.is_cancel_requested
+                or (closing is not None and closing.is_set())
+                or not rclpy.ok()):
+            raise Canceled()
+        if time.monotonic() > deadline:
+            raise Timeout()
         self._turn_to(handle, target, deadline)
         if planned:
             return 'failed', 'Nav2 did not reach a place around the spot; facing it from here'
@@ -377,8 +395,18 @@ class FallApproachNode(Node):
         return result is not None and result.status == GoalStatus.STATUS_SUCCEEDED
 
     def _call(self, client, goal, handle, deadline, stop=None):
-        if not client.wait_for_server(timeout_sec=min(2.0, max(0.1, deadline - time.monotonic()))):
-            return None
+        closing = getattr(self, 'closing', None)
+        wait_until = min(time.monotonic() + 2.0, deadline)
+        while not client.wait_for_server(
+                timeout_sec=min(0.2, max(0.05, wait_until - time.monotonic()))):
+            if (handle.is_cancel_requested
+                    or (closing is not None and closing.is_set())
+                    or not rclpy.ok()):
+                raise Canceled()
+            if time.monotonic() >= deadline:
+                raise Timeout()
+            if time.monotonic() >= wait_until:
+                return None
         self.child = None
         sent = client.send_goal_async(goal)
         try:
@@ -403,8 +431,11 @@ class FallApproachNode(Node):
         return result
 
     def _wait(self, future, handle, deadline, stop=None):
+        closing = getattr(self, 'closing', None)
         while not future.done():
-            if handle.is_cancel_requested or not rclpy.ok():
+            if (handle.is_cancel_requested
+                    or (closing is not None and closing.is_set())
+                    or not rclpy.ok()):
                 raise Canceled()
             if time.monotonic() > deadline:
                 raise Timeout()
@@ -425,10 +456,19 @@ class FallApproachNode(Node):
     def _wait_motion(self, future, label):
         warn_at = time.monotonic() + CANCEL_SETTLE_S
         warned = False
+        closing = getattr(self, 'closing', None)
+        shutdown_deadline = None
         while not future.done() and rclpy.ok():
-            if not warned and time.monotonic() >= warn_at:
+            now = time.monotonic()
+            if not warned and now >= warn_at:
                 self.get_logger().warning(f'{label} is unconfirmed; retaining motion ownership')
                 warned = True
+            if closing is not None and closing.is_set():
+                if shutdown_deadline is None:
+                    shutdown_deadline = now + CANCEL_SETTLE_S + 3.0
+                if now >= shutdown_deadline:
+                    self.get_logger().warning(f'{label} timed out during shutdown')
+                    break
             time.sleep(0.02)
         return future.result() if future.done() else None
 
@@ -513,12 +553,14 @@ class FallApproachNode(Node):
 
 
 def main(args=None):
-    rclpy.init(args=args)
+    # Keep ROS communication alive long enough to cancel Nav2 on SIGINT/TERM.
+    rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
 
     def interrupt(_signum, _frame):
         raise KeyboardInterrupt
 
-    previous = signal.signal(signal.SIGTERM, interrupt)
+    previous_int = signal.signal(signal.SIGINT, interrupt)
+    previous_term = signal.signal(signal.SIGTERM, interrupt)
     node = FallApproachNode()
     executor = MultiThreadedExecutor(num_threads=4)
     executor.add_node(node)
@@ -528,11 +570,18 @@ def main(args=None):
         pass
     finally:
         node.closing.set()
-        node._settle_child()
-        executor.shutdown()
+        shutdown_deadline = time.monotonic() + CANCEL_SETTLE_S + 5.0
+        while (rclpy.ok()
+                and (node.busy.locked() or node.child is not None)
+                and time.monotonic() < shutdown_deadline):
+            executor.spin_once(timeout_sec=0.1)
+        executor.shutdown(timeout_sec=2.0)
+        if hasattr(executor, '_executor'):
+            executor._executor.shutdown(wait=False, cancel_futures=True)
         node.server.destroy()
         node.destroy_node()
-        signal.signal(signal.SIGTERM, previous)
+        signal.signal(signal.SIGINT, previous_int)
+        signal.signal(signal.SIGTERM, previous_term)
         if rclpy.ok():
             rclpy.shutdown()
 

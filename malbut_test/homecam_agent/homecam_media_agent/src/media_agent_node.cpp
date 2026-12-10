@@ -380,7 +380,7 @@ public:
     start_audio_capture();
     RCLCPP_INFO(
       get_logger(),
-      "GStreamer support is available; the encoder starts after the first image");
+      "GStreamer ready; video encoding starts when a viewer or storage peer connects");
 #else
     RCLCPP_WARN(
       get_logger(),
@@ -403,8 +403,8 @@ public:
 #elif HOMECAM_HAVE_GSTREAMER
     RCLCPP_WARN(
       get_logger(),
-      "Amazon KVS WebRTC SDK support is disabled. Frames are encoded to a "
-      "local fakesink; no remote media is sent.");
+      "Amazon KVS WebRTC SDK support is disabled. Video encoding stays idle unless "
+      "encode_without_consumer is enabled for local diagnostics.");
 #else
     RCLCPP_WARN(
       get_logger(),
@@ -508,6 +508,7 @@ private:
     declare_parameter<bool>("monitoring_enabled", false);
     declare_parameter<bool>("camera_enabled", true);
     declare_parameter<bool>("microphone_enabled", true);
+    declare_parameter<bool>("encode_without_consumer", false);
     declare_parameter<std::string>("ptt_playout_mode", "adaptive");
     declare_parameter<int>("ptt_playout_delay_ms", 300);
     declare_parameter<bool>("ptt_plc", true);
@@ -535,6 +536,7 @@ private:
     config.monitoring_enabled = get_parameter("monitoring_enabled").as_bool();
     config.camera_enabled = get_parameter("camera_enabled").as_bool();
     config.microphone_enabled = get_parameter("microphone_enabled").as_bool();
+    config.encode_without_consumer = get_parameter("encode_without_consumer").as_bool();
     return config;
   }
 
@@ -544,7 +546,7 @@ private:
     last_frame_time_ = std::chrono::steady_clock::now();
     has_frame_.store(true);
 
-    if (!config_.camera_enabled) {
+    if (!config_.camera_enabled || !video_demand_) {
       return;
     }
 
@@ -779,14 +781,19 @@ private:
   void send_queued_frame(QueuedEncodedFrame queued, const bool storage)
   {
     if (shutting_down_.load()) {return;}
-    const bool allowed = storage ?
-      media_generation_allows_io(
-      storage_transport_generation_.load(), queued.generation,
-      media_permitted_.load()) :
-      media_generation_allows_io(
-      active_transport_generation_.load(), queued.generation,
-      media_permitted_.load());
-    if (!allowed) {return;}
+    const auto is_frame_allowed = [&]() {
+      if (storage) {
+        return queued.generation == storage_generation_.load() &&
+               media_generation_allows_io(
+                 storage_transport_generation_.load(), queued.generation,
+                 media_permitted_.load());
+      }
+      return queued.generation == session_generation_.load() &&
+             media_generation_allows_io(
+               active_transport_generation_.load(), queued.generation,
+               media_permitted_.load());
+    };
+    if (!is_frame_allowed()) {return;}
 
     KvsTransport * const target =
       storage ? storage_transport_.get() : transport_.get();
@@ -797,14 +804,7 @@ private:
     {
       std::lock_guard<std::mutex> lock(target_mutex);
       if (shutting_down_.load()) {return;}
-      const bool still_allowed = storage ?
-        media_generation_allows_io(
-        storage_transport_generation_.load(), queued.generation,
-        media_permitted_.load()) :
-        media_generation_allows_io(
-        active_transport_generation_.load(), queued.generation,
-        media_permitted_.load());
-      if (!still_allowed) {return;}
+      if (!is_frame_allowed()) {return;}
       accepted = queued.video ?
         target->push_h264(queued.frame, &error) :
         target->push_opus(queued.frame, &error);
@@ -1182,6 +1182,24 @@ private:
   void maintain_gstreamer_pipelines()
   {
     const auto now = std::chrono::steady_clock::now();
+    // Never wait behind signaling HTTP/SDK work on the ROS executor. Retain
+    // the last observed peer state until that transport lock is available.
+    {
+      std::unique_lock<std::mutex> lock(transport_mutex_, std::try_to_lock);
+      if (lock.owns_lock()) {
+        viewer_connected_ = transport_->peer_connected();
+      }
+    }
+    {
+      std::unique_lock<std::mutex> lock(storage_transport_mutex_, std::try_to_lock);
+      if (lock.owns_lock()) {
+        storage_connected_ = storage_transport_->peer_connected();
+      }
+    }
+    video_demand_ = video_encoding_needed(config_, viewer_connected_, storage_connected_);
+    if (!video_demand_ && pipeline_ != nullptr) {
+      stop_pipeline();
+    }
     if (pipeline_ != nullptr && !pipeline_bus_healthy(pipeline_, "video")) {
       stop_pipeline();
       schedule_video_retry();
@@ -1826,7 +1844,18 @@ private:
                 if (outcome.success) {
                   outcome.transport_started_at =
                   std::chrono::steady_clock::now();
-                  transport_generation->store(request_generation);
+                  if (
+                    !shutting_down->load() && media_permitted->load() &&
+                    request_generation == desired_generation->load())
+                  {
+                    transport_generation->store(request_generation);
+                  } else {
+                    transport->stop();
+                    transport_generation->store(0U);
+                    outcome.success = false;
+                    outcome.error =
+                    "storage session cancelled while signaling connected";
+                  }
                 }
               }
             }
@@ -2048,6 +2077,7 @@ private:
     }
     if (
       storage_session_id_.empty() || restart_required ||
+      storage_transport_generation_.load() != storage_generation_.load() ||
       storage_session_refresh_due(age_ms, refresh_age_ms) ||
       storage_session_hard_expired(age_ms, hard_age_ms) ||
       session_lease_expired(
@@ -2067,9 +2097,10 @@ private:
   bool media_inputs_ready() const
   {
 #if HOMECAM_HAVE_KVS && HOMECAM_HAVE_GSTREAMER
+    // Signaling must precede encoding: waiting for pipeline_ here would
+    // deadlock the first viewer/storage connection with demand-driven video.
     return config_.camera_enabled &&
            camera_is_healthy() &&
-           pipeline_ != nullptr &&
            audio_capture_pipeline_ != nullptr;
 #else
     return false;
@@ -2268,7 +2299,8 @@ private:
     }
 #if HOMECAM_HAVE_GSTREAMER
     const std::string local_state =
-      pipeline_ == nullptr ? "waiting_for_camera" : "encoding_local";
+      pipeline_ != nullptr ? "encoding_local" :
+      camera_is_healthy() ? "waiting_for_consumer" : "waiting_for_camera";
 #else
     const std::string local_state = "health_only";
 #endif
@@ -2283,7 +2315,8 @@ private:
                  state == GST_STATE_PLAYING;
         };
       // Camera OFF requires the pipeline to have actually been destroyed.
-      video_ready = config_.camera_enabled ? playing(pipeline_) : pipeline_ != nullptr;
+      video_ready = config_.camera_enabled ?
+        (camera_is_healthy() && (!video_demand_ || playing(pipeline_))) : pipeline_ != nullptr;
       audio_ready = playing(audio_capture_pipeline_);
 #endif
       const bool applied = media_settings_apply_ready(status, video_ready, audio_ready);
@@ -2512,10 +2545,16 @@ private:
       // Invalidate both outbound frames and inbound PTT before changing any
       // pipeline. A session worker can only re-enable I/O for this generation.
       session_generation_.fetch_add(1U);
+      if (p2p_sender_) {
+        p2p_sender_->clear();
+      }
     }
     if (storage_state_changed) {
       storage_generation_.fetch_add(1U);
       storage_transport_generation_.store(0U);
+      if (storage_sender_) {
+        storage_sender_->clear();
+      }
       if (!storage_session_id_.empty()) {
         storage_session_expires_at_ms_ = 0;
       }
@@ -2594,6 +2633,9 @@ private:
   }
 
   MediaConfig config_;
+  bool video_demand_{false};
+  bool viewer_connected_{false};
+  bool storage_connected_{false};
   bool heartbeat_relay_enabled_{false};
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr heartbeat_requests_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr heartbeat_replies_;

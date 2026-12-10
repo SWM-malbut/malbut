@@ -4,6 +4,8 @@ from enum import Enum
 import json
 import math
 import random
+import signal
+import time
 
 from geometry_msgs.msg import PoseStamped
 from lifecycle_msgs.srv import GetState
@@ -17,6 +19,7 @@ from rclpy.qos import (
     QoSProfile,
     ReliabilityPolicy,
 )
+from rclpy.signals import SignalHandlerOptions
 from rclpy.time import Time
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
@@ -773,14 +776,28 @@ class RoamingManager(Node):
 
 def main(args=None) -> None:
     """Run the roaming manager until shutdown."""
-    rclpy.init(args=args)
+    # Keep ROS communication alive long enough to flush Nav2 cancel on SIGINT/TERM.
+    rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
+
+    def interrupt(_signum, _frame):
+        raise KeyboardInterrupt
+
+    previous_int = signal.signal(signal.SIGINT, interrupt)
+    previous_term = signal.signal(signal.SIGTERM, interrupt)
     node = RoamingManager()
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:
         pass
     finally:
+        if rclpy.ok():
+            node._navigator.cancel()
+            flush_until = time.monotonic() + 0.5
+            while rclpy.ok() and time.monotonic() < flush_until:
+                rclpy.spin_once(node, timeout_sec=0.05)
         node.destroy_node()
+        signal.signal(signal.SIGINT, previous_int)
+        signal.signal(signal.SIGTERM, previous_term)
         if rclpy.ok():
             rclpy.shutdown()
 

@@ -35,6 +35,7 @@ const SPLIT_COLORS = [
 const WALL_SNAP_DISTANCE_METERS = 0.25;
 // A room this large at 5 cm cells is a 200 m x 200 m floor: far beyond a home.
 const MAX_PIXELS = 16_000_000;
+const MAX_COORDINATE_METERS = 10_000;
 
 // ------------------------------------------------------------------ numbers (Python parity)
 
@@ -151,12 +152,20 @@ class Mask {
 function drawLine(mask: Mask, from: [number, number], to: [number, number], value: number) {
   let [x0, y0] = from;
   const [x1, y1] = to;
+  if (
+    !Number.isSafeInteger(x0) || !Number.isSafeInteger(y0) ||
+    !Number.isSafeInteger(x1) || !Number.isSafeInteger(y1)
+  ) {
+    return;
+  }
   const dx = Math.abs(x1 - x0);
   const dy = -Math.abs(y1 - y0);
   const sx = x0 < x1 ? 1 : -1;
   const sy = y0 < y1 ? 1 : -1;
   let error = dx + dy;
-  for (;;) {
+  let remaining = dx + Math.abs(y1 - y0) + 4;
+  while (remaining > 0) {
+    remaining -= 1;
     mask.set(x0, y0, value);
     if (x0 === x1 && y0 === y1) return;
     const twice = 2 * error;
@@ -197,10 +206,17 @@ function drawThickSegment(mask: Mask, from: [number, number], to: [number, numbe
 
 /** Fill a polygon including its boundary pixels, like cv2.fillPoly. */
 function fillPoly(mask: Mask, points: Array<[number, number]>, value: number) {
+  if (!points.length) return;
   const edges = points.map((point, index) => [point, points[(index + 1) % points.length]] as const);
-  const ys = points.map((point) => point[1]);
-  const top = Math.max(0, Math.min(...ys));
-  const bottom = Math.min(mask.height - 1, Math.max(...ys));
+  let minY = points[0][1];
+  let maxY = points[0][1];
+  for (let index = 1; index < points.length; index += 1) {
+    const py = points[index][1];
+    if (py < minY) minY = py;
+    if (py > maxY) maxY = py;
+  }
+  const top = Math.max(0, minY);
+  const bottom = Math.min(mask.height - 1, maxY);
   for (let y = top; y <= bottom; y += 1) {
     const crossings: number[] = [];
     for (const [a, b] of edges) {
@@ -454,8 +470,29 @@ function followBorder(
 // ------------------------------------------------------------------ rasterize rooms
 
 function rasterizeGeometries(geometries: RoomGeometry[], resolution: number) {
+  if (!Number.isFinite(resolution) || resolution <= 0) {
+    throw new RoomGeometryError("resolution must be positive");
+  }
   const points = geometries.flatMap(geometryPoints);
   if (!points.length) throw new RoomGeometryError("Room geometry contains no points");
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const point of points) {
+    if (
+      !Array.isArray(point) || point.length < 2 ||
+      typeof point[0] !== "number" || typeof point[1] !== "number" ||
+      !Number.isFinite(point[0]) || !Number.isFinite(point[1]) ||
+      Math.abs(point[0]) > MAX_COORDINATE_METERS || Math.abs(point[1]) > MAX_COORDINATE_METERS
+    ) {
+      throw new RoomGeometryError("Room coordinates must be finite [x, y]");
+    }
+    if (point[0] < minX) minX = point[0];
+    if (point[0] > maxX) maxX = point[0];
+    if (point[1] < minY) minY = point[1];
+    if (point[1] > maxY) maxY = point[1];
+  }
   const margin = resolution * 4;
   // Put the grid on the rooms' own lattice: User Maps from a SLAM map have corners on cell
   // centers (half a cell off whole multiples), and a grid half a cell away would pull every
@@ -463,13 +500,18 @@ function rasterizeGeometries(geometries: RoomGeometry[], resolution: number) {
   const offset = (value: number) => ((value % resolution) + resolution) % resolution;
   const offsetX = offset(points[0][0]);
   const offsetY = offset(points[0][1]);
-  const minimumX = Math.floor((Math.min(...points.map((p) => p[0])) - margin - offsetX) / resolution) * resolution + offsetX;
-  const maximumX = Math.ceil((Math.max(...points.map((p) => p[0])) + margin - offsetX) / resolution) * resolution + offsetX;
-  const minimumY = Math.floor((Math.min(...points.map((p) => p[1])) - margin - offsetY) / resolution) * resolution + offsetY;
-  const maximumY = Math.ceil((Math.max(...points.map((p) => p[1])) + margin - offsetY) / resolution) * resolution + offsetY;
+  const minimumX = Math.floor((minX - margin - offsetX) / resolution) * resolution + offsetX;
+  const maximumX = Math.ceil((maxX + margin - offsetX) / resolution) * resolution + offsetX;
+  const minimumY = Math.floor((minY - margin - offsetY) / resolution) * resolution + offsetY;
+  const maximumY = Math.ceil((maxY + margin - offsetY) / resolution) * resolution + offsetY;
   const width = Math.ceil((maximumX - minimumX) / resolution) + 1;
   const height = Math.ceil((maximumY - minimumY) / resolution) + 1;
-  if (width * height > MAX_PIXELS) throw new RoomGeometryError("Room is too large to split safely");
+  if (
+    !Number.isSafeInteger(width) || !Number.isSafeInteger(height) ||
+    width <= 0 || height <= 0 || width * height > MAX_PIXELS
+  ) {
+    throw new RoomGeometryError("Room is too large to split safely");
+  }
   const transform = new LocalTransform(minimumX, maximumY, resolution);
   const masks = geometries.map((geometry) => {
     const mask = new Mask(width, height);
@@ -740,8 +782,8 @@ function splitFeature(source: RoomFeature, part: {
 /** Split one room with wall-to-wall dividers (each a list of [x, y] points). */
 export function splitRoomFeature(room: RoomFeature, line: unknown, resolution = 0.05, minimumRoomArea = 1): RoomFeature[] {
   if (room?.properties?.role !== "room") throw new RoomGeometryError("selected feature is not a Room");
-  if (!(resolution > 0)) throw new RoomGeometryError("resolution must be positive");
-  if (!(minimumRoomArea > 0)) throw new RoomGeometryError("minimum_room_area must be positive");
+  if (!Number.isFinite(resolution) || resolution <= 0) throw new RoomGeometryError("resolution must be positive");
+  if (!Number.isFinite(minimumRoomArea) || minimumRoomArea <= 0) throw new RoomGeometryError("minimum_room_area must be positive");
   const { masks: [roomMask], transform } = rasterizeGeometries([room.geometry], resolution);
   const labels = cutRoom(roomMask, transform, line, minimumRoomArea);
   const parts = [1, 2].map((label) => {
@@ -782,7 +824,7 @@ export function mergeRoomFeatures(rooms: RoomFeature[], resolution = 0.05): Room
   if (rooms.some((room) => room?.properties?.role !== "room")) {
     throw new RoomGeometryError("all selected features must be Rooms");
   }
-  if (!(resolution > 0)) throw new RoomGeometryError("resolution must be positive");
+  if (!Number.isFinite(resolution) || resolution <= 0) throw new RoomGeometryError("resolution must be positive");
   const sourceIds = rooms.map(roomId);
   if (sourceIds[0] === sourceIds[1]) throw new RoomGeometryError("two different Rooms are required for a merge");
   const { masks, transform } = rasterizeGeometries(rooms.map((room) => room.geometry), resolution);

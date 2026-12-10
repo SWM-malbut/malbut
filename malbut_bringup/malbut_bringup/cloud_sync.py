@@ -493,6 +493,19 @@ def _stamp(path):
     return info.st_mtime_ns, info.st_size
 
 
+def _sanitize_json_value(value):
+    """Replace non-finite floats so diagnostics and manifests stay strict JSON."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {k: _sanitize_json_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_json_value(item) for item in value]
+    if isinstance(value, tuple):
+        return [_sanitize_json_value(item) for item in value]
+    return value
+
+
 def capability_manifests(directory=None):
     """List registered capabilities and their input defaults for remote debugging."""
     if directory is None:
@@ -514,9 +527,16 @@ def capability_manifests(directory=None):
                 'mode': execution.get('mode'), 'priority': execution.get('priority'),
                 'resources': execution.get('resources', []),
                 'map_requirement': execution.get('map_requirement'),
-                'fields': {name: {'type': spec.get('type'),
-                                  **({'default': spec['default']} if 'default' in spec else {})}
-                           for name, spec in fields.items()},
+                'fields': {
+                    name: {
+                        'type': spec.get('type'),
+                        **(
+                            {'default': _sanitize_json_value(spec['default'])}
+                            if 'default' in spec else {}
+                        ),
+                    }
+                    for name, spec in fields.items()
+                },
             })
         except (OSError, KeyError, TypeError, AttributeError, yaml.YAMLError):
             continue
@@ -716,6 +736,8 @@ class CloudSync:
             try:
                 self.client.request(
                     f'/api/device/v1/robot/commands/{command_id}/complete', 'POST', result)
+            except (ValueError, TypeError) as error:
+                self._warn(f'Dropped unserializable command receipt {command_id}: {error}')
             except CloudError as error:
                 if error.status != 404:
                     raise
@@ -750,9 +772,15 @@ class CloudSync:
         except (ValueError, RuntimeError, OSError, FutureTimeout) as error:
             message = str(error)[:512] or 'Robot query timed out'
             result = {'ok': False, 'result': {'error': message}}
-        if len(json.dumps(result, ensure_ascii=False, default=str).encode('utf-8')) > (
-                MAX_RESULT_BYTES):
-            result = {'ok': False, 'result': {'error': 'Result exceeds the cloud size limit'}}
+        try:
+            encoded = json.dumps(
+                result, ensure_ascii=False, allow_nan=False, default=str
+            ).encode('utf-8')
+        except (ValueError, TypeError):
+            result = {'ok': False, 'result': {'error': 'Result is not valid JSON'}}
+        else:
+            if len(encoded) > MAX_RESULT_BYTES:
+                result = {'ok': False, 'result': {'error': 'Result exceeds the cloud size limit'}}
         self.seen[command_id] = result
         self.pending[command_id] = result
         if operation == 'manual_move' and result['ok']:
@@ -803,7 +831,8 @@ class CloudSync:
             maps=[{'id': item['id'], 'name': item['name']} for item in self.maps[:64]],
             cloud={'interval_s': self.interval, 'pending_receipts': len(self.pending),
                    'last_warning': self.last_warning})
-        return json.loads(json.dumps(diagnostics, default=str))
+        return json.loads(json.dumps(
+            _sanitize_json_value(diagnostics), allow_nan=False, default=str))
 
     def _zone_escape(self, runtime, floor, blocked, pose):
         """

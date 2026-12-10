@@ -31,7 +31,7 @@ def test_shutdown_drains_workers_before_destroying_node(monkeypatch):
     events = []
     node, executor = Mock(), Mock()
     executor.spin.side_effect = KeyboardInterrupt
-    executor.shutdown.side_effect = lambda: events.append('stop executor')
+    executor.shutdown.side_effect = lambda **_: events.append('stop executor')
     executor._executor.shutdown.side_effect = lambda **_: events.append('join workers')
     node.save_latest.side_effect = lambda: events.append('save pose')
     node.destroy_node.side_effect = lambda: events.append('destroy node')
@@ -41,6 +41,7 @@ def test_shutdown_drains_workers_before_destroying_node(monkeypatch):
     monkeypatch.setattr(relocalization_node.rclpy, 'ok', lambda: False)
     relocalization_node.main()
     assert events == ['stop executor', 'join workers', 'save pose', 'destroy node']
+    executor.shutdown.assert_called_once_with(timeout_sec=2.0)
     executor._executor.shutdown.assert_called_once_with(wait=True)
 
 

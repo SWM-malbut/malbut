@@ -271,9 +271,17 @@ export async function listFallIncidentPage(deviceId: string, filter: IncidentFil
     `SELECT incident_id,start_at,end_at FROM fall_incident_clips
      WHERE device_id=$1 AND incident_id=ANY($2::text[]) ORDER BY segment_index`, [deviceId, ids],
   )).rows;
-  const spans = clips.length ? await recordingSpans(deviceId,
-    new Date(Math.min(...clips.map((c) => Date.parse(iso(c.start_at)!)))).toISOString(),
-    new Date(Math.max(...clips.map((c) => Date.parse(iso(c.end_at)!)))).toISOString()) : [];
+  let minStart = Infinity;
+  let maxEnd = -Infinity;
+  for (const clip of clips) {
+    const startMs = Date.parse(iso(clip.start_at)!);
+    const endMs = Date.parse(iso(clip.end_at)!);
+    if (Number.isFinite(startMs) && startMs < minStart) minStart = startMs;
+    if (Number.isFinite(endMs) && endMs > maxEnd) maxEnd = endMs;
+  }
+  const spans = Number.isFinite(minStart) && Number.isFinite(maxEnd)
+    ? await recordingSpans(deviceId, new Date(minStart).toISOString(), new Date(maxEnd).toISOString())
+    : [];
   const linked = new Map((await pool.query(
     `SELECT mine.incident_id,count(DISTINCT o.incident_id)::int AS n FROM fall_incident_clips mine
      JOIN fall_incident_clips o ON o.device_id=mine.device_id AND o.incident_id<>mine.incident_id

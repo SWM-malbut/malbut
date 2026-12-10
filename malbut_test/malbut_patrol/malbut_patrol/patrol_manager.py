@@ -811,13 +811,22 @@ class PatrolManager(Node):
         self.child.cancel()
         deadline = time.monotonic() + self.settings['cancel_completion_timeout_s']
         warned = False
+        shutdown_deadline = None
         while not self.child.settled and rclpy.ok():
-            if not warned and time.monotonic() > deadline:
+            now = time.monotonic()
+            if not warned and now > deadline:
                 warned = True
                 self.get_logger().error(
                     'Nav2 stop is unconfirmed; retaining patrol ownership')
                 self._publish_status('stopping',
                                      'Nav2 stop unconfirmed; retaining ownership')
+            if self.stop_event.is_set():
+                if shutdown_deadline is None:
+                    shutdown_deadline = now + self.settings['cancel_completion_timeout_s'] + 3.0
+                if now >= shutdown_deadline:
+                    self.get_logger().error(
+                        'Nav2 stop timed out during patrol node shutdown')
+                    break
             self.child.wake.wait(0.05)
             self.child.wake.clear()
         return self.child.settled
@@ -1467,10 +1476,16 @@ def main(args=None):
         node.request_shutdown()
     finally:
         node.request_shutdown()
-        while rclpy.ok() and (node.busy or (
-                node.child is not None and not node.child.settled)):
+        shutdown_deadline = time.monotonic() + max(
+            float(node.settings.get('cancel_completion_timeout_s', 5.0)) + 5.0,
+            10.0,
+        )
+        while (rclpy.ok()
+                and time.monotonic() < shutdown_deadline
+                and (node.busy or (
+                    node.child is not None and not node.child.settled))):
             executor.spin_once(timeout_sec=0.1)
-        executor.shutdown()
+        executor.shutdown(timeout_sec=2.0)
         node.server.destroy()
         node.destroy_node()
         signal.signal(signal.SIGTERM, previous_term)

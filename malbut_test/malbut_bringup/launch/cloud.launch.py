@@ -21,9 +21,10 @@ def generate_launch_description():
         SetEnvironmentVariable('HOMECAM_DEVICE_TOKEN_FILE', LaunchConfiguration('token_file')),
         Node(package='malbut_bringup', executable='robot_cloud_sync',
              name='robot_cloud_sync', output='screen',
-             # Owned Bringup (nav2/homecam/speech) needs >5 s to tear down cleanly
-             # before robot_cloud_sync stops relaying homecam heartbeats.
-             sigterm_timeout='60', sigkill_timeout='15',
+             # Owned Bringup (nav2/homecam/speech) needs up to ~83 s in the worst
+             # case (31 s cancel drain + 45 s SIGINT + 7 s escalation) to tear down
+             # cleanly before robot_cloud_sync stops relaying homecam heartbeats.
+             sigterm_timeout='90', sigkill_timeout='15',
              parameters=[{
                  'use_sim_time': False, 'manage_bringup': True, 'map_topic': '/map',
                  'backend_url': LaunchConfiguration('backend_url'),

@@ -148,8 +148,10 @@ class _CppModel:
                 error.native_decode = native_decode
                 raise error
             for index in range(self.library.mb_whisper_segment_count(self.context)):
+                raw_text = self.library.mb_whisper_segment_text(self.context, index)
+                text = '' if not raw_text else raw_text.decode('utf-8', errors='replace')
                 self.last_segments.append(SimpleNamespace(
-                    text=self.library.mb_whisper_segment_text(self.context, index).decode('utf-8'),
+                    text=text,
                     start=self.library.mb_whisper_segment_start(self.context, index) / 100,
                     end=self.library.mb_whisper_segment_end(self.context, index) / 100,
                 ))
