@@ -2,8 +2,8 @@
 
 공유 객체 검출기. upstream [yolo_ros](https://github.com/mgonzs13/yolo_ros)의
 `YoloNode`를 그대로 사용하고 설정·실행·실측 시간 기록만 Malbut에서 담당한다.
-사람 외에도 COCO 객체를 `/yolo/detections` (`yolo_msgs/msg/DetectionArray`)로 발행한다.
-구독자는 필요한 클래스만 선택한다. upstream의 별도 tracking/3D 노드는 실행하지 않는다.
+기본 설정은 사람(COCO 클래스 0)만 검출해 `/yolo/detections` (`yolo_msgs/msg/DetectionArray`)로 발행한다.
+upstream의 별도 tracking/3D 노드는 실행하지 않는다.
 
 ## 준비
 
@@ -37,7 +37,7 @@ ros2 launch malbut_yolo yolo.launch.py use_sim_time:=false
 `python_executable`을 지정할 수 있다. 기본 모델은 YOLO26n `.pt`, CUDA FP16이다.
 TensorRT `.engine`은 upstream의 `.to(device)` 경로가 지원하지 않으므로 이 launch에
 그대로 넣지 않는다. CPU는 필요한 경우에만 `device:=cpu`로 명시한다.
-카메라 topic·프레임은 원본 그대로 유지하고 새 입력을 처리한다. 별도 Hz 제한은 없다.
+카메라 발행률은 그대로 유지하고, YOLO는 초당 최대 10프레임만 추론한다.
 
 YOLO·ReID는 Bringup 상시 노드이며 시스템 관리자 Manifest를 만들지 않는다.
 upstream lifecycle/enable 서비스는 유지한다. Bringup에서 모델을 로드하고 설정된
