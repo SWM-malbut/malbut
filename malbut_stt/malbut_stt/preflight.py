@@ -3,7 +3,7 @@
 import struct
 
 
-def check_stt(model_path, library_path, *, device_index=0, cpp_threads=6):
+def check_stt(model_path, library_path, *, device_index=0, cpp_threads=2):
     """
     Load the local ABI 3 model and read one 16 kHz microphone frame.
 
