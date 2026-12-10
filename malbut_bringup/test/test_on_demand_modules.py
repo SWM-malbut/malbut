@@ -74,7 +74,7 @@ def _fake_runtime(tmp_path, specs, *, idle_timeout_s=90.0, start_timeout_s=5.0):
 def test_parse_specs_validates_modules_paths_and_arguments():
     assert parse_specs('') == {}
     assert parse_specs(None) == {}
-    raw = json.dumps(_spec('patrol', scan_topic='/scan_raw'))
+    raw = json.dumps(_spec('patrol', scan_topic='/scan_raw', following_config=''))
     parsed = parse_specs(raw)
     assert set(parsed) == {'patrol'}
     assert build_launch_argv(parsed['patrol']) == [
