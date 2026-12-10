@@ -57,6 +57,13 @@ class FakeNav2:
                      callback_group=group)
         ActionServer(node, nav2.BackUp, 'backup', self._back_up, callback_group=group,
                      cancel_callback=lambda _goal: CancelResponse.ACCEPT)
+        approach = getattr(node, '_approach_node', None)
+        if approach is not None:
+            for client in (
+                approach.planner, approach.follower, approach.spinner,
+                approach.navigator, approach.backer,
+            ):
+                assert client.wait_for_server(timeout_sec=5)
 
     def _plan(self, handle):
         self.planned.append(handle.request)
@@ -137,6 +144,7 @@ def ros():
 
     place()
     fake.place = place
+    fake._approach_node = node
     statuses = []
     fake.create_subscription(String, '/malbut/falls/approach/status',
                              lambda m: statuses.append(json.loads(m.data)),
