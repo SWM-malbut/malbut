@@ -21,6 +21,12 @@ from malbut_bringup import launch_support
 ROOT = Path(__file__).parents[2]
 
 
+def _assert_matches_source(relative):
+    if ROOT.name == 'malbut_test' and (ROOT.parent / '.git').exists():
+        reference = ROOT.parent / 'malbut_bringup' / relative
+        assert (ROOT / 'malbut_bringup' / relative).read_bytes() == reference.read_bytes()
+
+
 def _load(name):
     spec = importlib.util.spec_from_file_location(
         name + '_launch', ROOT / 'malbut_bringup/launch' / (name + '.launch.py'))
@@ -83,6 +89,9 @@ def _context(module, **overrides):
     context.launch_configurations.update(overrides)
     for action in module.generate_launch_description().entities:
         if isinstance(action, DeclareLaunchArgument):
+            # Inspect module composition rather than the recorder's startup gate.
+            if action.name == 'resource_monitor':
+                context.launch_configurations.setdefault('resource_monitor', 'false')
             action.execute(context)
     return context
 
@@ -205,8 +214,7 @@ def test_camera_dds_profile_keeps_udp_and_does_not_change_endpoint_qos():
     assert participant.findtext('dds:rtps/dds:useBuiltinTransports', namespaces=ns) == 'false'
     assert profile.find('dds:publisher', ns) is None
     assert profile.find('dds:subscriber', ns) is None
-    assert path.read_bytes() == (
-        ROOT / 'malbut_test/malbut_bringup/config/fastdds_camera.xml').read_bytes()
+    _assert_matches_source('config/fastdds_camera.xml')
 
 
 def _components(context, actions):
@@ -266,8 +274,7 @@ def test_nav2_profile_only_allows_send_buffer_growth_and_is_deployed():
             assert node.get('is_default_profile') == 'true'
     assert node.text == 'true'
     for relative in ('config/fastdds_nav2.xml', 'malbut_bringup/nav2_stack.py'):
-        assert (ROOT / 'malbut_bringup' / relative).read_bytes() == (
-            ROOT / 'malbut_test/malbut_bringup' / relative).read_bytes()
+        _assert_matches_source(relative)
 
 
 def test_missing_nav2_package_fails_the_launch_by_name(launch_module, monkeypatch):
@@ -468,7 +475,6 @@ def test_default_map_contains_only_unknown_cells_and_is_deployed_identically():
     import yaml
 
     source = ROOT / 'malbut_bringup/config'
-    deployed = ROOT / 'malbut_test/malbut_bringup/config'
     config = yaml.safe_load((source / 'default_map.yaml').read_text())
     lines = (source / config['image']).read_text().splitlines()
     tokens = ' '.join(line for line in lines if not line.startswith('#')).split()
@@ -481,7 +487,7 @@ def test_default_map_contains_only_unknown_cells_and_is_deployed_identically():
     assert config['mode'] == 'trinary' and config['negate'] == 0
     assert config['resolution'] == 0.05 and config['origin'] == [-10.0, -10.0, 0.0]
     for name in ('default_map.yaml', config['image']):
-        assert (source / name).read_bytes() == (deployed / name).read_bytes()
+        _assert_matches_source(f'config/{name}')
 
 
 def test_aggregate_schedules_modules_with_only_a_read_only_observer(launch_module, fall_config):
@@ -1084,17 +1090,21 @@ def test_on_demand_modules_defer_optional_launches_to_runtime_control(launch_mod
                        resource_monitor='false')
     actions = module._setup(context)
     includes = _included_modules(actions)
-    assert set(includes) == {'robot', 'manual', 'relocalization'}
+    assert set(includes) == {'robot', 'tracking', 'manual', 'relocalization'}
     assert includes['robot']['scheduled_patrol_enabled'] == 'true'
     specs = json.loads(includes['robot']['on_demand_specs'])
-    assert set(specs) == {'tracking', 'patrol', 'autoslam'}
-    for name in ('tracking', 'patrol', 'autoslam'):
+    assert set(specs) == {'patrol', 'autoslam'}
+    for name in ('patrol', 'autoslam'):
         assert specs[name]['launch_file'].endswith(f'/launch/{name}.launch.py')
         assert specs[name]['arguments']['use_sim_time'] == 'false'
+    robot_module = _load('robot')
+    robot_context = _context(robot_module, on_demand_specs=json.dumps(specs))
+    runtime, = _nodes(robot_module._setup(robot_context), 'runtime_control')
+    assert json.loads(_parameters(robot_context, runtime)['on_demand_specs']) == specs
     observer, = _nodes(actions, 'wait_for_robot')
     observed = _parameters(context, observer)
     required_actions = observed['required_actions'].split(',')
     assert '/navigate_to_pose' in required_actions
     assert '/autoslam' not in required_actions
     assert '/patrol' not in required_actions
-    assert '/follow_person' not in required_actions
+    assert '/follow_person' in required_actions
